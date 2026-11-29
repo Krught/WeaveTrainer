@@ -141,12 +141,4 @@ When you're a hunter in a real fight, live mode watches your Auto Shots and swin
 
 ## Slash commands
 
-`/weave` open/close · `keys` · `macros` · `settings` · `tutorial` · `challenges` · `history` · `replay` · `char` (use your character) · `live on|off` · `set <rule> <value>` · `rules` · `defaults` · `scale <0.5-2>` · `resetpos`
-
-## Not confirmed for Forever (so they're settings)
-
-The dummy's real size, whether a held Auto Shot retries every 0.5 s (the wiki) or as soon as you stop (the sim), and where Dark Rune / Juju Flurry stand (they aren't in Forever's data, so they aren't included). Damage numbers are approximate: the score doesn't use them.
-
-## Files
-
-`Data.lua` spells and items · `Engine.lua` simulation, scoring, coach, ghost · `UI.lua` window · `Keybinds.lua` · `Macros.lua` · `Settings.lua` · `Panels.lua` history, challenges, replay · `Tutorial.lua` · `Stats.lua` your character · `Extras.lua` minimap, key bindings, sounds, history, guild · `Live.lua` live mode · `Core.lua` saved variables, flight popup, slash commands · `Bindings.xml`
+`/weave` open/close · `keys` · `macros` · `settings` · `tutorial` · `challenges` · `history` · `replay` · `char` (use your character) · `live on|off` · `set <rule> <value>` · `rules` · `defaults` · `scale <0.5-2>` · `resetpos` · `model` (check what your character model can show)
