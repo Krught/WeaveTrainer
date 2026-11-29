@@ -40,6 +40,7 @@ jobs:
           rm -rf WeaveTrainer
 
       - name: Create or update the release for this version
+        id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -47,7 +48,10 @@ jobs:
           tag="v$VERSION"
           # Same version pushed again: replace that release so it points at the newest build.
           if gh release view "$tag" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
             gh release delete "$tag" --yes --cleanup-tag
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
           fi
           git push origin ":refs/tags/$tag" 2> /dev/null || true
           gh release create "$tag" "WeaveTrainer-$VERSION.zip" \
@@ -55,3 +59,50 @@ jobs:
             --title "Weave Trainer $VERSION" \
             --notes "Weave Trainer $VERSION for WoW Forever. Unzip into Interface\\AddOns\\ (you get a WeaveTrainer folder), then /reload." \
             --latest
+
+      # Upload to CurseForge, once per version (pushing the same version again
+      # only rebuilds the GitHub release). Needs the repository secrets
+      # CF_API_KEY (CurseForge API token) and CF_PROJECT_ID; skipped without them.
+      # The game version defaults to 1.60.1 (WoW Forever); set the repository
+      # variable CF_GAME_VERSION to change it (comma-separate several).
+      - name: Upload to CurseForge
+        if: steps.release.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+          CF_PROJECT_ID: ${{ secrets.CF_PROJECT_ID }}
+          CF_GAME_VERSION: ${{ vars.CF_GAME_VERSION || '1.60.1' }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ -z "$CF_API_KEY" ] || [ -z "$CF_PROJECT_ID" ]; then
+            echo "CF_API_KEY / CF_PROJECT_ID not set: skipping CurseForge."
+            exit 0
+          fi
+          api="https://wow.curseforge.com/api"
+          # Turn the game version names into CurseForge's ids.
+          ids=$(curl -sf -H "X-Api-Token: $CF_API_KEY" "$api/game/versions" | WANT="$CF_GAME_VERSION" python3 -c '
+          import json, os, sys
+          want = [w.strip() for w in os.environ["WANT"].split(",") if w.strip()]
+          versions = json.load(sys.stdin)
+          ids = [v["id"] for v in versions if v["name"] in want]
+          missing = [w for w in want if w not in [v["name"] for v in versions]]
+          if missing:
+              sys.exit("CurseForge has no game version named: " + ", ".join(missing))
+          print(json.dumps(ids))
+          ')
+          echo "Game version ids: $ids"
+          metadata=$(VERSION="$VERSION" IDS="$ids" python3 -c '
+          import json, os
+          print(json.dumps({
+              "displayName": "WeaveTrainer-" + os.environ["VERSION"],
+              "changelog": "Weave Trainer " + os.environ["VERSION"] + ". Changes: https://github.com/" + os.environ.get("GITHUB_REPOSITORY", "") + "/commits/main",
+              "changelogType": "text",
+              "gameVersions": json.loads(os.environ["IDS"]),
+              "releaseType": "release",
+          }))
+          ')
+          curl -sf -H "X-Api-Token: $CF_API_KEY" \
+            -F "metadata=$metadata" \
+            -F "file=@WeaveTrainer-$VERSION.zip" \
+            "$api/projects/$CF_PROJECT_ID/upload-file"
+          echo
+          echo "Uploaded WeaveTrainer-$VERSION.zip to CurseForge project $CF_PROJECT_ID."
