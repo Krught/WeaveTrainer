@@ -37,6 +37,8 @@ local TABS = {
 		} },
 		{ key = "latency", label = "Latency (ms)", kind = "num", step = 10, min = 0, max = 400, fmt = "%d ms" },
 		{ key = "usePing", label = "Use my real ping", kind = "dbbool", on = "Yes (overrides latency)", off = "No" },
+		{ key = "preMove", label = "Pre-move (latency window)", kind = "bool",
+			on = "Move in the last <latency> of the windup", off = "Off: stand still to the end" },
 		{ key = "weaponToggle", label = "Melee / Auto Shot toggling", kind = "choice", choices = {
 			{ "manual", "Manual: macros / keys (guide)" },
 			{ "auto", "Auto-swap: switches with range" },

@@ -177,7 +177,15 @@ function KB.ActionForSlot(slot)
 			end
 		end
 		local sid = GetMacroSpell and GetMacroSpell(id)
-		if sid then return actionForSpell(sid) end
+		if sid then
+			local action = actionForSpell(sid)
+			-- "/cast !Auto Shot" only turns it on; second value: keep the "!".
+			if action == "autoshot" then
+				local _, _, body = GetMacroInfo(id)
+				if body and body:lower():find("!%s*auto shot") then return action, true end
+			end
+			return action
+		end
 		local _, link = GetMacroItem and GetMacroItem(id)
 		local itemID = link and tonumber(link:match("item:(%d+)"))
 		if itemID then return KB.ITEMS[itemID] end

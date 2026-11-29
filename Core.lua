@@ -158,7 +158,7 @@ local HELP = {
 	"/weave macros - open the macro editor",
 	"/weave tutorial | challenges | history | replay | settings",
 	"/weave char - copy your equipped gear into the custom values (Settings > Rules)",
-	"/weave view [0|90|180|270] - camera: behind you, left side, boss side, right side (or V)",
+	"/weave view [0|90|180|270|custom] - camera: behind you, left side, boss side, right side, custom orbit (or V)",
 	"/weave findkeys [all] - find your WoW keybinds for every ability (all: replace keys you set too)",
 	"/weave model - what your character model can show (if weapons don't appear in hand)",
 	"/weave live on|off - grade weaving in real fights",
@@ -220,7 +220,8 @@ SlashCmdList.WEAVETRAINER = function(input)
 	elseif cmd == "view" then
 		ns.UI:Create()
 		local ang = tonumber(a)
-		if ang and ang % 90 == 0 then ns.UI:SetView(ang % 360) else ns.UI:SetView() end
+		if a == "custom" then ns.UI:SetView("custom")
+		elseif ang and ang % 90 == 0 then ns.UI:SetView(ang % 360) else ns.UI:SetView() end
 		ns.msg("view: " .. ns.UI.VIEW_NAMES[ns.db.viewAngle or 0])
 	elseif cmd == "model" then
 		ns.UI:Create()

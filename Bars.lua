@@ -289,7 +289,8 @@ function Bars.ScanReal()
 	if want then
 		for _, btn in ipairs(realButtons()) do
 			local visible = btn.IsVisible and btn:IsVisible()
-			local action = visible and ns.Keybinds.ActionForSlot(slotOf(btn))
+			local action, bang
+			if visible then action, bang = ns.Keybinds.ActionForSlot(slotOf(btn)) end
 			if action then
 				used = used + 1
 				local ov = Bars.overlays[used]
@@ -305,6 +306,7 @@ function Bars.ScanReal()
 				ov:SetFrameLevel((btn.GetFrameLevel and btn:GetFrameLevel() or 1) + 5)
 				ov.size = (btn.GetHeight and btn:GetHeight()) or ICON
 				UI:SetSlotAction(ov, action)
+				ov.bang = bang
 				ov:Show()
 			end
 		end
@@ -312,7 +314,7 @@ function Bars.ScanReal()
 	for i = used + 1, #Bars.overlays do
 		local ov = Bars.overlays[i]
 		ov:Hide()
-		ov.id = nil
+		ov.id, ov.bang = nil, nil
 	end
 	Bars.realCount = used
 end

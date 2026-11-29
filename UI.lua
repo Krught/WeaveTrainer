@@ -35,11 +35,14 @@ end
 -- x = sideways (+ is to your right when you face the boss). The camera sits
 -- at (cx, cy), CAM_H up, looking along (fx, fy); (rx, ry) is its right.
 -- Views: 0 = behind you, 90 = from your left, 180 = from the boss's side,
--- 270 = from your right.
+-- 270 = from your right, "custom" = orbit around you with the mouse
+-- (yaw in degrees like the angles above, pitch, distance in yards).
 local CAM = { cx = 0, cy = CAM_BACK, fx = 0, fy = -1, rx = 1, ry = 0, angle = 0 }
 UI.CAM = CAM
-UI.VIEW_ANGLES = { 0, 90, 180, 270 }
-UI.VIEW_NAMES = { [0] = "Behind you", [90] = "Left side", [180] = "Boss side", [270] = "Right side" }
+UI.VIEW_ANGLES = { 0, 90, 180, 270, "custom" }
+UI.VIEW_NAMES = { [0] = "Behind you", [90] = "Left side", [180] = "Boss side", [270] = "Right side", custom = "Custom" }
+local CUSTOM_DEFAULT = { yaw = 30, pitch = 20, dist = 9 }
+local PITCH_MIN, PITCH_MAX, DIST_MIN, DIST_MAX = 2, 70, 3, 45
 local PLAYER_X = -1.7 -- where you stand sideways (keeps you off the dummy in the default view)
 
 -- Depth and sideways offset of world point (x, y) from the camera.
@@ -95,6 +98,7 @@ local ENC_LABEL = { dummy = "Dummy", boss = "Boss", moving = "Drifting" }
 local function tex(parent, layer, sub, r, g, b, a)
 	local t = parent:CreateTexture(nil, layer or "ARTWORK", nil, sub or 0)
 	t:SetColorTexture(r or 1, g or 1, b or 1, a or 1)
+	t.rgba = { r or 1, g or 1, b or 1, a or 1 }
 	return t
 end
 UI.tex = tex
@@ -469,7 +473,23 @@ function UI:CreateView(f)
 	self.viewBtn:SetSize(104, 18)
 	self.viewBtn:SetPoint("TOPRIGHT", -6, -6)
 	self.viewBtn:SetFrameLevel(view:GetFrameLevel() + 8)
+	self.viewBtn:SetScript("OnEnter", function(b)
+		GameTooltip:SetOwner(b, "ANCHOR_LEFT")
+		GameTooltip:SetText("Camera view")
+		GameTooltip:AddLine("Click: next view (behind, left, boss side, right, custom).", 1, 1, 1, true)
+		GameTooltip:AddLine("Right-drag the view to orbit the camera (switches to Custom). In Custom, left-drag orbits too and the mouse wheel zooms.", 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	self.viewBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 	self:SetView(ns.db.viewAngle or 0)
+
+	-- Mouse on the view: orbit / zoom the custom camera; elsewhere a left-drag
+	-- still moves the window, as it does on the rest of it.
+	view:EnableMouse(true)
+	view:EnableMouseWheel(true)
+	view:SetScript("OnMouseDown", function(_, btn) UI:ViewMouseDown(btn) end)
+	view:SetScript("OnMouseUp", function(_, btn) UI:ViewMouseUp(btn) end)
+	view:SetScript("OnMouseWheel", function(_, delta) UI:ViewWheel(delta) end)
 
 	-- Sideways toggle: which way the turn / strafe keys take you.
 	self.sideBtn = button(view, "", 104, function() UI:SetSideIn() end)
@@ -597,51 +617,74 @@ function UI:CreateView(f)
 	self.lightText:SetPoint("BOTTOM", rbox, "TOP", 0, 3)
 end
 
--- A patch of ground: lane yards y1..y2 (from the boss), sideways -halfW..halfW
--- (centred on cx). Clipped where it runs under the bottom of the view, then
--- drawn as a trapezoid (its near and far edges are level on screen in every view).
-local function placeBand(view, t, y1, y2, halfW, cx)
-	cx = cx or 0
-	local x1, x2 = cx - halfW, cx + halfW
-	if y2 <= y1 then t:Hide(); return end
-	local zmin = Z_MIN
-	if CAM.fx == 0 then
-		-- Looking along the lane: depth changes with y.
-		local za, zb = toCam(0, y1), toCam(0, y2)
-		if za < zmin and zb < zmin then t:Hide(); return end
-		if za < zmin then y1 = y1 + (y2 - y1) * (zmin - za) / (zb - za)
-		elseif zb < zmin then y2 = y1 + (y2 - y1) * (zmin - za) / (zb - za) end
-	else
-		-- Looking across the lane: depth changes with x.
-		local za, zb = toCam(x1, 0), toCam(x2, 0)
-		if za < zmin and zb < zmin then t:Hide(); return end
-		if za < zmin then x1 = x1 + (x2 - x1) * (zmin - za) / (zb - za)
-		elseif zb < zmin then x2 = x1 + (x2 - x1) * (zmin - za) / (zb - za) end
-	end
-	local pts = {}
-	for i, c in ipairs({ { x1, y1 }, { x2, y1 }, { x1, y2 }, { x2, y2 } }) do
-		local px, py = projectW(c[1], c[2], 0)
-		pts[i] = { px, py }
-	end
-	table.sort(pts, function(a, b) return a[2] < b[2] end)
-	local ll, lr = pts[1], pts[2]
-	if ll[1] > lr[1] then ll, lr = lr, ll end
-	local ul, ur = pts[3], pts[4]
-	if ul[1] > ur[1] then ul, ur = ur, ul end
-	local minX, maxX = min(ll[1], ul[1]), max(lr[1], ur[1])
-	local minY, maxY = min(ll[2], lr[2]), max(ul[2], ur[2])
+-- Put texture t on screen as the quad p1..p4 (in order around it: they
+-- become its top-left, top-right, bottom-right and bottom-left corners).
+local function setQuad(view, t, p1, p2, p3, p4)
+	local minX, maxX = min(p1[1], p2[1], p3[1], p4[1]), max(p1[1], p2[1], p3[1], p4[1])
+	local minY, maxY = min(p1[2], p2[2], p3[2], p4[2]), max(p1[2], p2[2], p3[2], p4[2])
 	if maxY - minY < 1 then maxY = minY + 1 end
 	if maxX - minX < 1 then maxX = minX + 1 end
 	t:ClearAllPoints()
 	t:SetPoint("BOTTOMLEFT", view, "BOTTOMLEFT", minX, minY)
 	t:SetPoint("TOPRIGHT", view, "BOTTOMLEFT", maxX, maxY)
 	if t.SetVertexOffset then
-		t:SetVertexOffset(1, ul[1] - minX, ul[2] - maxY)
-		t:SetVertexOffset(2, ll[1] - minX, ll[2] - minY)
-		t:SetVertexOffset(3, ur[1] - maxX, ur[2] - maxY)
-		t:SetVertexOffset(4, lr[1] - maxX, lr[2] - minY)
+		t:SetVertexOffset(1, p1[1] - minX, p1[2] - maxY)
+		t:SetVertexOffset(2, p4[1] - minX, p4[2] - minY)
+		t:SetVertexOffset(3, p2[1] - maxX, p2[2] - maxY)
+		t:SetVertexOffset(4, p3[1] - maxX, p3[2] - minY)
 	end
 	t:Show()
+end
+
+-- A second texture for a band, for when clipping leaves five corners (seen
+-- at an angle in the custom view). It follows the band's Hide and colour.
+local function bandExtra(t)
+	if t.extra then return t.extra end
+	local layer, sub = t:GetDrawLayer()
+	local e = t:GetParent():CreateTexture(nil, layer, nil, sub)
+	e:SetColorTexture(unpack(t.rgba or { 1, 1, 1, 1 }))
+	e:Hide()
+	local hide, setColor = e.Hide, e.SetColorTexture
+	t.Hide = function(self) hide(self); hide(e) end
+	t.SetColorTexture = function(self, ...) setColor(self, ...); setColor(e, ...) end
+	t.extra = e
+	return e
+end
+
+-- A patch of ground: lane yards y1..y2 (from the boss), sideways -halfW..halfW
+-- (centred on cx). Clipped where it runs under the bottom of the view, then
+-- drawn as a quad (two when the clipping leaves five corners).
+local function placeBand(view, t, y1, y2, halfW, cx)
+	cx = cx or 0
+	local x1, x2 = cx - halfW, cx + halfW
+	if y2 <= y1 then t:Hide(); return end
+	local zmin = max(Z_MIN, 0.3)
+	local poly = { { x1, y1 }, { x2, y1 }, { x2, y2 }, { x1, y2 } }
+	local pts = {}
+	for i = 1, 4 do
+		local a, b = poly[i], poly[i % 4 + 1]
+		local za, zb = toCam(a[1], a[2]), toCam(b[1], b[2])
+		if za >= zmin then pts[#pts + 1] = a end
+		if (za >= zmin) ~= (zb >= zmin) then
+			local k = (zmin - za) / (zb - za)
+			pts[#pts + 1] = { a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k }
+		end
+	end
+	if #pts < 3 then t:Hide(); return end
+	for i, c in ipairs(pts) do
+		local px, py = projectW(c[1], c[2], 0)
+		pts[i] = { px, py }
+	end
+	if #pts == 3 then
+		setQuad(view, t, pts[1], pts[2], pts[3], pts[3])
+	else
+		setQuad(view, t, pts[1], pts[2], pts[3], pts[4])
+	end
+	if #pts == 5 then
+		setQuad(view, bandExtra(t), pts[1], pts[4], pts[5], pts[5])
+	elseif t.extra then
+		t.extra:Hide()
+	end
 end
 
 -- An upright billboard standing at world (wx, wy): sideways x1..x2 yards from
@@ -679,7 +722,18 @@ function UI:UpdateCamera(dt)
 	local d = eng.dist
 	CAM.angle = a
 	local camH, hor
-	if a == 0 then
+	if a == "custom" then
+		-- Orbit around you (chest high): yaw like the fixed views, pitch up from level.
+		local c = self:CustomCam()
+		local yaw, pitch = math.rad(c.yaw), math.rad(c.pitch)
+		local horiz = max(0.5, c.dist * math.cos(pitch))
+		camH = 1 + c.dist * math.sin(pitch)
+		CAM.fx, CAM.fy = math.sin(yaw), -math.cos(yaw)
+		CAM.cx, CAM.cy = PLAYER_X - CAM.fx * horiz, d - CAM.fy * horiz
+		CAM.angle = c.yaw
+		-- Keep you a little below the middle of the view: the horizon moves up as the camera does.
+		hor = floor(max(20, VIEW_H * 0.4 + (camH - 1) * FOCAL / horiz))
+	elseif a == 0 then
 		camH, hor = 1.6, VIEW_H - 65
 		CAM.cx, CAM.cy, CAM.fx, CAM.fy = 0, d + CAM_BACK, 0, -1
 	elseif a == 180 then
@@ -701,7 +755,7 @@ function UI:UpdateCamera(dt)
 		if a == 90 then CAM.cx, CAM.fx = -self.camL, 1 else CAM.cx, CAM.fx = self.camL, -1 end
 		CAM.cy, CAM.fy = self.camY, 0
 	end
-	if a == 0 or a == 180 then self.camL, self.camY = nil, nil end
+	if a ~= 90 and a ~= 270 then self.camL, self.camY = nil, nil end
 	CAM.rx, CAM.ry = -CAM.fy, CAM.fx
 	if camH ~= CAM_H or hor ~= HORIZON then
 		CAM_H, HORIZON = camH, hor
@@ -721,6 +775,12 @@ function UI:LayoutGround()
 	g.line:ClearAllPoints()
 	g.line:SetPoint("LEFT", self.view, "BOTTOMLEFT", 0, HORIZON)
 	g.line:SetPoint("RIGHT", self.view, "BOTTOMRIGHT", 0, HORIZON)
+	-- Looking down steeply (custom view) the horizon can be above the view.
+	local skyShown = HORIZON < VIEW_H
+	g.sky:SetShown(skyShown); g.line:SetShown(skyShown)
+	g.ground:ClearAllPoints()
+	g.ground:SetPoint("BOTTOMLEFT")
+	g.ground:SetPoint("TOPRIGHT", self.view, "BOTTOMRIGHT", 0, min(HORIZON, VIEW_H))
 end
 
 -- Left = in / left = out (nil: swap).
@@ -738,10 +798,83 @@ function UI:RefreshSide()
 	self.sideBtn:SetText(leftIn and "Left = in" or "Left = out")
 end
 
+-- The custom camera's saved yaw / pitch / distance.
+function UI:CustomCam()
+	local c = ns.db.customCam
+	if type(c) ~= "table" then
+		c = { yaw = CUSTOM_DEFAULT.yaw, pitch = CUSTOM_DEFAULT.pitch, dist = CUSTOM_DEFAULT.dist }
+		ns.db.customCam = c
+	end
+	c.yaw = tonumber(c.yaw) or CUSTOM_DEFAULT.yaw
+	c.pitch = min(PITCH_MAX, max(PITCH_MIN, tonumber(c.pitch) or CUSTOM_DEFAULT.pitch))
+	c.dist = min(DIST_MAX, max(DIST_MIN, tonumber(c.dist) or CUSTOM_DEFAULT.dist))
+	return c
+end
+
+function UI:ViewMouseDown(btn)
+	local custom = ns.db.viewAngle == "custom"
+	if btn == "LeftButton" and not custom then
+		if self.frame:IsMovable() then self.frame:StartMoving(); self.viewMovingFrame = true end
+		return
+	end
+	if btn ~= "LeftButton" and btn ~= "RightButton" then return end
+	if not custom then
+		-- Start orbiting from the view you were in.
+		local c = self:CustomCam()
+		c.yaw = tonumber(ns.db.viewAngle) or 0
+		self:SetView("custom")
+	end
+	local x, y = GetCursorPosition()
+	self.camDrag = { btn = btn, x = x, y = y }
+	self.view:SetScript("OnUpdate", function() UI:ViewDragUpdate() end)
+end
+
+function UI:ViewDragUpdate()
+	local dr = self.camDrag
+	if not dr or not IsMouseButtonDown(dr.btn) then self:ViewMouseUp(dr and dr.btn); return end
+	local x, y = GetCursorPosition()
+	local sc = self.view:GetEffectiveScale()
+	local dx, dy = (x - dr.x) / sc, (y - dr.y) / sc
+	dr.x, dr.y = x, y
+	if dx == 0 and dy == 0 then return end
+	local c = self:CustomCam()
+	c.yaw = (c.yaw + dx * 0.4) % 360
+	c.pitch = min(PITCH_MAX, max(PITCH_MIN, c.pitch - dy * 0.3))
+	self.modelFacing = nil
+end
+
+function UI:ViewMouseUp()
+	if self.viewMovingFrame then
+		self.viewMovingFrame = nil
+		self.frame:StopMovingOrSizing()
+		self:SavePosition()
+	end
+	if self.camDrag then
+		self.camDrag = nil
+		self.view:SetScript("OnUpdate", nil)
+	end
+end
+
+-- Mouse wheel over the view: zoom the custom camera, unless that wheel key
+-- (with its modifiers) is bound to something.
+function UI:ViewWheel(delta)
+	local KB = ns.Keybinds
+	local key = delta > 0 and "MOUSEWHEELUP" or "MOUSEWHEELDOWN"
+	if ns.db.viewAngle ~= "custom" or KB.capturing or (self.keymap and self.keymap[KB.KeyString(key)]) then
+		return self:OnWheel(delta)
+	end
+	local c = self:CustomCam()
+	c.dist = min(DIST_MAX, max(DIST_MIN, c.dist * (delta > 0 and 0.88 or 1 / 0.88)))
+end
+
 function UI:SetView(angle)
 	if angle == nil then
 		local cur = ns.db.viewAngle or 0
-		angle = (cur + 90) % 360
+		local list = UI.VIEW_ANGLES
+		angle = list[1]
+		for i, v in ipairs(list) do
+			if v == cur then angle = list[i % #list + 1] end
+		end
 	end
 	ns.db.viewAngle = angle
 	self.camL, self.camY, self.modelFacing = nil, nil, nil
@@ -752,7 +885,8 @@ function UI:DrawScene()
 	local eng, s, view = self.eng, self.eng.s, self.view
 	self:UpdateCamera(self.lastDt)
 	local spot = eng:Spot()
-	local side = CAM.fx ~= 0
+	local sideK = math.abs(CAM.fx) -- 0 looking along the lane, 1 looking across it
+	local side = sideK > 0.7
 
 	local colors = ns.db.worldColors
 	if colors then
@@ -766,10 +900,19 @@ function UI:DrawScene()
 
 	for _, m in ipairs(self.marks) do
 		local yd = (m.yd == "min" and s.minRange) or (m.yd == "melee" and s.meleeRange) or m.yd
-		local zz = toCam(0, yd)
-		local ax, ay = projectW(-LANE, yd, 0)
-		local bx, by = projectW(LANE, yd, 0)
-		local visible = colors and (side and (ax >= -20 and ax <= VIEW_W + 20) or (not side and zz > Z_MIN))
+		-- The line across the lane, clipped where it runs under the bottom of the view.
+		local x1, x2 = -LANE, LANE
+		local za, zb = toCam(x1, yd), toCam(x2, yd)
+		local zmin = max(Z_MIN, 0.3)
+		local visible = colors and (za > zmin or zb > zmin)
+		local ax, ay, bx, by
+		if visible then
+			if za < zmin then x1 = x1 + (x2 - x1) * (zmin - za) / (zb - za)
+			elseif zb < zmin then x2 = x1 + (x2 - x1) * (zmin - za) / (zb - za) end
+			ax, ay = projectW(x1, yd, 0)
+			bx, by = projectW(x2, yd, 0)
+			visible = max(ax, bx) >= -20 and min(ax, bx) <= VIEW_W + 20 and min(ay, by) <= VIEW_H
+		end
 		if visible then
 			m.line:ClearAllPoints()
 			if m.line.SetStartPoint then
@@ -802,18 +945,21 @@ function UI:DrawScene()
 	local X, Y = DUMMY_X, 0
 	local big = s.targetSize == "large" and 1.35 or 1
 	-- Seen from the side the dummy is thinner (its arms point along your view).
-	local w = side and 0.55 or 1
+	local w = 1 - 0.45 * sideK
+	local armW = 1 - 0.75 * sideK
 	placeRect(view, d.shadow, X, Y, -0.7 * big, 0.7 * big, -0.05, 0.03)
 	placeRect(view, d.base, X, Y, -0.45 * big, 0.45 * big, 0, 0.12)
 	placeRect(view, d.post, X, Y, -0.09 * big, 0.09 * big, 0.1, 1.0 * big, dx * 0.4)
 	placeRect(view, d.body, X, Y, -0.38 * big * w, 0.38 * big * w, 0.85 * big, 1.7 * big, dx)
 	placeRect(view, d.belt, X, Y, -0.39 * big * w, 0.39 * big * w, 1.05 * big, 1.13 * big, dx)
-	placeRect(view, d.arms, X, Y, -0.85 * big * (side and 0.25 or 1), 0.85 * big * (side and 0.25 or 1), 1.42 * big, 1.54 * big, dx)
+	placeRect(view, d.arms, X, Y, -0.85 * big * armW, 0.85 * big * armW, 1.42 * big, 1.54 * big, dx)
 	placeRect(view, d.head, X, Y, -0.22 * big, 0.22 * big, 1.74 * big, 2.15 * big, dx)
 	-- The dummy draws in front of you when it's the nearer one (boss-side view).
 	local zd = toCam(X, Y)
 	local zp = toCam(PLAYER_X, eng.dist)
 	local front = zd < zp
+	-- Behind the camera (custom view, orbiting past it): don't draw it.
+	self.dummyFrame:SetShown(zd > 0.6)
 	if front ~= self.dummyFront then
 		self.dummyFront = front
 		self.dummyFrame:SetFrameLevel(view:GetFrameLevel() + (front and 4 or 1))
@@ -905,6 +1051,12 @@ function UI:CreateHud(f)
 	self.shotBar.label:SetText("Auto Shot")
 	self.windupTex = tex(self.shotBar, "ARTWORK", 2, 0, 0, 0, 0.45)
 	self.windupTex:SetPoint("TOPRIGHT"); self.windupTex:SetPoint("BOTTOMRIGHT")
+	-- Pre-move zone (after Appel Swings Forever): the end of the windup where
+	-- you can already start moving, because the server sees it `latency` later.
+	self.preMoveTex = tex(self.shotBar, "ARTWORK", 3, 0.3, 1, 0.4, 0.55)
+	self.preMoveTex:Hide()
+	self.preMoveTex2 = tex(self.shotBar, "ARTWORK", 3, 0.3, 1, 0.4, 0.55)
+	self.preMoveTex2:Hide()
 	-- Auto Shot line: where you must be standing still.
 	self.autoLine = tex(self.shotBar, "OVERLAY", 3, 1, 1, 1, 0.9)
 	self.autoLine:SetWidth(2)
@@ -1064,7 +1216,11 @@ function UI:CreateSlot(parent, size)
 	b.on:SetSize(6, 6)
 	b.on:SetPoint("TOPLEFT", 2, -2)
 	b.on:Hide()
-	b:SetScript("OnClick", function(self) if self.id then UI:DoAction(self.id) end end)
+	b:SetScript("OnClick", function(self)
+		if not self.id then return end
+		-- A real-bar macro with "/cast !Auto Shot" only turns Auto Shot on.
+		UI:DoAction((self.bang and self.id == "autoshot") and "autoshot!" or self.id)
+	end)
 	b:SetScript("OnEnter", function(self)
 		if not GameTooltip or not self.id then return end
 		local id = self.id
@@ -1207,6 +1363,35 @@ function UI:LayoutLights()
 	self:LayoutMeter()
 end
 
+-- The pre-move zone on the Auto Shot bar, for the bar style in use.
+function UI:LayoutPreMove()
+	local eng, a, b = self.eng, self.preMoveTex, self.preMoveTex2
+	local key = eng and table.concat({ ns.db.swingStyle or "default", eng:PreMoveWindow(), eng.windup or 0, eng.shotSpeed or 0 }, ":")
+	if key and key == self.preMoveKey then return end
+	self.preMoveKey = key
+	a:Hide(); b:Hide()
+	a:ClearAllPoints(); b:ClearAllPoints()
+	local win = eng and eng:PreMoveWindow() or 0
+	if win <= 0 then return end
+	local sb, style = self.shotBar, ns.db.swingStyle or "default"
+	if style == "twophase" then
+		-- The windup fills the whole bar: the zone is its last `win` of it.
+		local w = max(2, BAR_W * min(1, win / eng.windup))
+		a:SetPoint("TOPRIGHT"); a:SetPoint("BOTTOMRIGHT"); a:SetWidth(w)
+		a.phase = "windup"
+	elseif style == "twobands" then
+		-- The bands meet in the middle: the zone is either side of it.
+		local w = max(1, BAR_W / 2 * min(1, win / eng.shotSpeed))
+		a:SetPoint("TOPRIGHT", sb, "TOP"); a:SetPoint("BOTTOMRIGHT", sb, "BOTTOM"); a:SetWidth(w)
+		b:SetPoint("TOPLEFT", sb, "TOP"); b:SetPoint("BOTTOMLEFT", sb, "BOTTOM"); b:SetWidth(w)
+		b:Show()
+	else
+		local w = max(2, BAR_W * min(1, win / eng.shotSpeed))
+		a:SetPoint("TOPRIGHT"); a:SetPoint("BOTTOMRIGHT"); a:SetWidth(w)
+	end
+	a:Show()
+end
+
 function UI:LayoutBars()
 	local eng = self.eng
 	local frac = eng and (eng.windup / eng.shotSpeed) or (0.5 / 3)
@@ -1221,6 +1406,7 @@ function UI:LayoutBars()
 		self.autoLine:SetPoint("TOP", self.shotBar, "TOPLEFT", BAR_W * (1 - frac), 0)
 		self.autoLine:SetPoint("BOTTOM", self.shotBar, "BOTTOMLEFT", BAR_W * (1 - frac), 0)
 	end
+	self:LayoutPreMove()
 	if eng then self.gcdBar.queue:SetWidth(BAR_W * eng.s.queueWindow / eng.s.gcd) end
 	if eng then self:LayoutLights() end
 	-- Position bar zones.
@@ -2148,6 +2334,7 @@ function UI:OnUpdate(dt)
 	-- Auto Shot bar (style from Settings > Display, like Appel Swings Forever).
 	local sb = self.shotBar
 	local style = ns.db.swingStyle or "default"
+	self:LayoutPreMove() -- follows haste, latency and the bar style
 	local p = 1 - eng.rr / eng.shotSpeed
 	local winding = eng.rr <= eng.windup
 	local r, g, b = 0.25, 0.55, 1.0
@@ -2155,6 +2342,7 @@ function UI:OnUpdate(dt)
 	if style == "twophase" then
 		-- Reload: a white bar drains (you may move). Windup: the fill grows (stand still).
 		self.windupTex:Hide(); self.autoLine:Hide(); self.autoLine2:Hide(); self.bandL:Hide(); self.bandR:Hide()
+		self.preMoveTex:SetShown(winding and eng:PreMoveWindow() > 0)
 		if winding then
 			sb:SetValue(1 - eng.rr / eng.windup)
 		else
@@ -2190,7 +2378,16 @@ function UI:OnUpdate(dt)
 		sb.right:SetText(why)
 	else
 		sb:SetStatusBarColor(r, g, b)
-		sb.right:SetText(ns.db.swingText == false and "" or (winding and "winding up: stand still" or ("%.1fs"):format(eng.rr)))
+		local win = eng:PreMoveWindow()
+		local txt
+		if winding and win > 0 and eng.rr <= win and eng.autoShotOn then
+			txt = "|cff50ff60move now (pre-move)|r"
+		elseif winding then
+			txt = "winding up: stand still"
+		else
+			txt = ("%.1fs"):format(eng.rr)
+		end
+		sb.right:SetText(ns.db.swingText == false and "" or txt)
 	end
 	if self.resetFlashT and self.resetFlashT > 0 then sb.right:SetText("restarted by your swing") end
 

@@ -68,6 +68,7 @@ Engine.DEFAULTS = {
 	coachMargin       = 0.2,
 	weaveTolerance    = 0.15,
 	latency           = 0,        -- ms; the UI delays presses by this
+	preMove           = true,     -- moving in the last `latency` ms of the windup doesn't stop the shot
 	manaMax           = 4245,     -- the sim's SV weave character, raid buffed
 	mp5               = 97,
 	spiritRegen       = 24.5,     -- 6.25 + Spirit/8 per second, outside the five-second rule
@@ -134,6 +135,7 @@ function Engine:Reset()
 	self.running, self.paused, self.finished = false, false, false
 	self.dist = s.startDist
 	self.moving, self.dir = false, 0
+	self.moveStartAt = nil      -- when you started moving (the server sees it `latency` later)
 	self.face = 0               -- 0 = facing the target, 0.5 = sideways, 1 = turned away
 	self.side = false           -- turned sideways (turn keys)
 	self.strafe = false         -- strafing: -1 in, 1 out (still facing the target)
@@ -421,7 +423,10 @@ function Engine:Tick(h)
 	end
 	cy.yards = cy.yards + abs(self.dist - before)
 	self.dir = canMove and dir or 0
+	local wasMoving = self.moving
 	self.moving = dir ~= 0
+	if self.moving and not wasMoving then self.moveStartAt = self.t end
+	if not self.moving then self.moveStartAt = nil end
 
 	if self.dir < 0 and not cy.inStart and self.cycleMelee == 0 then cy.inStart = self.t end
 	if self.dir > 0 and cy.swingAt and not cy.outStart then cy.outStart = self.t end
@@ -458,7 +463,7 @@ function Engine:Tick(h)
 
 	-- Auto Shot.
 	local facing = self.face == 0
-	local canShoot = self.autoShotOn and (not self.moving) and facing and d >= s.minRange and d <= s.maxRange
+	local canShoot = self.autoShotOn and not self:ServerMoving() and facing and d >= s.minRange and d <= s.maxRange
 	if self.rr > self.windup then
 		self.rr = self.rr - h
 		self.blocked, self.windingUp = false, false
@@ -990,6 +995,21 @@ function Engine:Zone()
 	elseif d < s.minRange + 1.5 then return "WEAVE"
 	elseif d <= s.maxRange then return "RANGE" end
 	return "FAR"
+end
+
+-- Pre-movement (after Appel Swings Forever): your movement reaches the server
+-- `latency` ms after you press the key, so moving in the last `latency` ms of
+-- the windup still lets the shot go off.
+function Engine:PreMoveWindow()
+	if not self.s.preMove then return 0 end
+	return (self.s.latency or 0) / 1000
+end
+
+-- Moving as far as Auto Shot is concerned.
+function Engine:ServerMoving()
+	if not self.moving then return false end
+	local w = self:PreMoveWindow()
+	return w <= 0 or not self.moveStartAt or self.t - self.moveStartAt >= w - 1e-9
 end
 
 function Engine:Spot() return self.s.minRange + self.s.spotSlack end
