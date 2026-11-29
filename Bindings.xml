@@ -1,0 +1,8 @@
+<Bindings>
+	<Binding name="WEAVETRAINER_TOGGLE" header="WEAVETRAINER" category="ADDONS">
+		WeaveTrainer_Toggle()
+	</Binding>
+	<Binding name="WEAVETRAINER_START" category="ADDONS">
+		WeaveTrainer_Start()
+	</Binding>
+</Bindings>

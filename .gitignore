@@ -1,0 +1,32 @@
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-*
+
+# Tooling and AI assistant files
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+
+# WoW saved variables and logs (never part of the addon)
+WTF/
+*.bak
+*.log
+SavedVariables/
+
+# Test / scratch output and packaging
+.luarocks/
+lua_modules/
+luacov.*
+*.zip
+*.tmp
+.release/
