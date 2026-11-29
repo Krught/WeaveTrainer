@@ -16,6 +16,7 @@ local sel = 1          -- the macro selected in the editor
 local SPELLS = {
 	["raptor strike"] = "raptor",
 	["auto shot"] = "autoshot",
+	["attack"] = "attack",
 	["strider kick"] = "kick",
 	["mongoose bite"] = "mongoose",
 	["wing clip"] = "wingclip",
@@ -524,6 +525,21 @@ function M.KeyFor(action)
 	return KB.Pretty(KB.First(action))
 end
 
+-- The first trainer action a macro casts (for its icon), like #showtooltip.
+function M.FirstAction(index)
+	local m = ns.db.macros and ns.db.macros[index]
+	if not m then return nil end
+	for _, item in ipairs(M.Parse(m.body)) do
+		if item.kind == "cast" then
+			for _, c in ipairs(item.clauses) do if c.action then return c.action end end
+		elseif item.kind == "castsequence" then
+			for _, st in ipairs(item.steps) do if st.action then return st.action end end
+		elseif item.kind == "startattack" then
+			return "attack"
+		end
+	end
+end
+
 -- One line per macro line: what the trainer does with it.
 function M.Explain(body)
 	local out = {}
@@ -660,7 +676,18 @@ function M.Create(UI)
 	M.name:SetMaxLetters(16)
 	M.name:SetScript("OnTextChanged", function(self, user)
 		local m = ns.db.macros[sel]
-		if user and m then m.name = self:GetText(); M.RefreshList() end
+		if user and m then
+			-- Bars store macros by name: follow the rename.
+			local old, new = m.name, self:GetText()
+			for _, bar in ipairs(ns.db.bars or {}) do
+				for k = 1, 6 do
+					if bar.slots[k] == "macro:" .. old then bar.slots[k] = "macro:" .. new end
+				end
+			end
+			m.name = new
+			M.RefreshList()
+			if ns.Bars.extra[1] then ns.Bars.Refresh() end
+		end
 	end)
 
 	local keyLabel = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")

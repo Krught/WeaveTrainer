@@ -23,8 +23,15 @@ local DB_DEFAULTS = {
 	swingStyle = "default",
 	swingText = true,
 	liveWaste = false,    -- wasted-time line while playing (false: end report only)
-	combatAnims = true,   -- your model swings, shoots and stands ready
-	readCharacter = true, -- read weapons / haste / run speed / mana when the window opens
+	combatAnims = true,
+	viewAngle = 0,
+	statsSource = "live", -- mana from your real character ("custom": Settings > Character)
+	custom = { int = 140, spirit = 90, mp5 = 15, buffs = { ai = true, motw = true, wisdom = true } },        -- camera: 0 behind you, 90 left side, 180 boss side, 270 right side   -- your model swings, shoots and stands ready
+	autoKeys = true,      -- find your WoW keybinds when the window opens
+	manualKeys = {},      -- actions whose keys you set yourself (finding keys leaves them)
+	realBars = true,      -- show the drill on your real action bars
+	barsLocked = false,   -- extra bars: drag freely (true: hold Shift)
+	gearSource = "live",  -- weapons, haste, run speed from your equipped gear ("custom": Settings > Rules)
 	usePing = true,
 	live = true,          -- grade weaving in real fights
 	liveShow = true,
@@ -150,7 +157,9 @@ local HELP = {
 	"/weave keys - open the keybind panel",
 	"/weave macros - open the macro editor",
 	"/weave tutorial | challenges | history | replay | settings",
-	"/weave char - use your character's weapons, haste, run speed and mana",
+	"/weave char - copy your equipped gear into the custom values (Settings > Rules)",
+	"/weave view [0|90|180|270] - camera: behind you, left side, boss side, right side (or V)",
+	"/weave findkeys [all] - find your WoW keybinds for every ability (all: replace keys you set too)",
 	"/weave model - what your character model can show (if weapons don't appear in hand)",
 	"/weave live on|off - grade weaving in real fights",
 	"/weave scale <0.5-2> - window size (or drag the corner grip)",
@@ -205,6 +214,14 @@ SlashCmdList.WEAVETRAINER = function(input)
 		elseif cmd == "replay" then ns.Replay.Open()
 		else ns.Settings.Open() end
 
+	elseif cmd == "findkeys" then
+		ns.UI:Create()
+		ns.Keybinds.ImportGame(a == "all")
+	elseif cmd == "view" then
+		ns.UI:Create()
+		local ang = tonumber(a)
+		if ang and ang % 90 == 0 then ns.UI:SetView(ang % 360) else ns.UI:SetView() end
+		ns.msg("view: " .. ns.UI.VIEW_NAMES[ns.db.viewAngle or 0])
 	elseif cmd == "model" then
 		ns.UI:Create()
 		ns.UI:ModelReport()

@@ -13,13 +13,14 @@ ns.UI = UI
 local max, min, floor, sin = math.max, math.min, math.floor, math.sin
 
 local FRAME_W, FRAME_H = 600, 566
-local VIEW_W, VIEW_H = 576, 250
+local VIEW_W, VIEW_H = 576, 300
 local BAR_W, TIMELINE_SECS = 340, 6
 local ICON = 34
 
 -- Camera: CAM_BACK yards behind you, CAM_H yards up. Depth z is measured from the camera.
+-- CAM_H and HORIZON change with the camera view (see UI:UpdateCamera).
 local CAM_BACK, CAM_H, FOCAL = 6, 1.6, 600
-local HORIZON = floor(VIEW_H * 0.74)
+local HORIZON = VIEW_H - 65
 local Z_MIN = CAM_H * FOCAL / HORIZON + 0.05 -- the depth where the ground meets the bottom edge
 local LANE = 2.6
 local RB_W, RB_H = 110, 25 -- Appel's readout size
@@ -28,6 +29,31 @@ local DUMMY_X = 0.7
 local function project(z, x, h)
 	local s = FOCAL / z
 	return VIEW_W / 2 + x * s, HORIZON - (CAM_H - h) * s, s
+end
+
+-- World: y = yards from the boss along the lane (you stand at y = distance),
+-- x = sideways (+ is to your right when you face the boss). The camera sits
+-- at (cx, cy), CAM_H up, looking along (fx, fy); (rx, ry) is its right.
+-- Views: 0 = behind you, 90 = from your left, 180 = from the boss's side,
+-- 270 = from your right.
+local CAM = { cx = 0, cy = CAM_BACK, fx = 0, fy = -1, rx = 1, ry = 0, angle = 0 }
+UI.CAM = CAM
+UI.VIEW_ANGLES = { 0, 90, 180, 270 }
+UI.VIEW_NAMES = { [0] = "Behind you", [90] = "Left side", [180] = "Boss side", [270] = "Right side" }
+local PLAYER_X = -1.7 -- where you stand sideways (keeps you off the dummy in the default view)
+
+-- Depth and sideways offset of world point (x, y) from the camera.
+local function toCam(x, y)
+	local dx, dy = x - CAM.cx, y - CAM.cy
+	return dx * CAM.fx + dy * CAM.fy, dx * CAM.rx + dy * CAM.ry
+end
+
+-- World point -> screen x, y, pixels per yard, depth.
+local function projectW(x, y, h)
+	local z, lat = toCam(x, y)
+	if z < 0.3 then z = 0.3 end
+	local sx, sy, sc = project(z, lat, h)
+	return sx, sy, sc, z
 end
 
 local ZONE_INFO = {
@@ -56,11 +82,6 @@ local CUES = {
 }
 
 -- The ability grid: 3 rows of 6. Row 1 is always there; rows 2-3 in the full rotation.
-local GRID = {
-	{ "raptor", "autoshot", "kick", "mongoose", "wingclip", "immolation" },
-	{ "serpent", "arcane", "multi", "aimed", "rapidfire", "mark" },
-	{ "manapot", "rune", "frenzy", "sapper", "ezthro", "dynamite" },
-}
 
 UI.DURATIONS = { 30, 60, 120, 180, 300, 0 } -- 0 = free mode (endless)
 local MODES = { "weave", "rotation" }
@@ -131,7 +152,41 @@ UI.KeyLabel = keyLabel
 local function abilityName(id)
 	local a = ns.Data.abilities[id]
 	if id == "autoshot" then return "Auto Shot" end
+	if id == "attack" then return "Attack" end
+	local mi = type(id) == "string" and tonumber(id:match("^m(%d+)$"))
+	if mi then
+		local m = ns.db.macros and ns.db.macros[mi]
+		return m and ("Macro: " .. (m.name ~= "" and m.name or mi)) or "Macro"
+	end
 	return a and a.name or id
+end
+UI.ActionName = abilityName
+
+-- The icon for an action or a macro ("m<i>": the icon of the first thing it casts).
+function UI.ActionIcon(id)
+	if id == "autoshot" then return "Interface\\Icons\\Ability_Whirlwind" end
+	if id == "attack" then
+		return (GetInventoryItemTexture and GetInventoryItemTexture("player", 16)) or "Interface\\Icons\\INV_Sword_04"
+	end
+	local mi = type(id) == "string" and tonumber(id:match("^m(%d+)$"))
+	if mi then
+		local first = ns.Macros.FirstAction(mi)
+		return first and first ~= ("m" .. mi) and UI.ActionIcon(first) or "Interface\\Icons\\INV_Misc_QuestionMark"
+	end
+	local a = ns.Data.abilities[id]
+	return a and a.icon or "Interface\\Icons\\INV_Misc_QuestionMark"
+end
+
+-- Is the action part of this drill? (Macros always are.)
+function UI:ActionAvailable(id)
+	local s = self.eng.s
+	if type(id) == "string" and id:match("^m%d+$") then return true end
+	if id == "autoshot" then return s.needAutoShot ~= false end
+	if id == "raptor" or id == "attack" or id == "wingclip" then return true end
+	if id == "kick" then return s.useKick end
+	if id == "mongoose" then return s.useMongoose end
+	if id == "mark" then return not s.markAlways end
+	return s.mode == "rotation"
 end
 
 ------------------------------------------------------------------------
@@ -269,6 +324,18 @@ end
 function UI:DrillSettings(overrides)
 	local s = {}
 	for k, v in pairs(ns.db.settings) do s[k] = v end
+	-- Weapons, haste, run speed: your equipped gear, or the Rules values.
+	if ns.db.gearSource ~= "custom" then
+		local g = ns.Stats.Gear()
+		if g then for k, v in pairs(g) do s[k] = v end end
+	end
+	-- Mana: your real character, or Settings > Character.
+	local m = ns.Stats.Mana()
+	if m then
+		if m.manaMax then s.manaMax = m.manaMax end
+		if m.mp5 then s.mp5 = m.mp5 end
+		if m.spiritRegen then s.spiritRegen = m.spiritRegen end
+	end
 	for k, v in pairs(overrides or {}) do s[k] = v end
 	if ns.db.usePing and GetNetStats then
 		local _, _, home, world = GetNetStats()
@@ -337,6 +404,7 @@ function UI:CreateView(f)
 	horizon:SetHeight(1)
 	horizon:SetPoint("LEFT", view, "BOTTOMLEFT", 0, HORIZON)
 	horizon:SetPoint("RIGHT", view, "BOTTOMRIGHT", 0, HORIZON)
+	self.groundTex = { sky = sky, ground = ground, line = horizon }
 
 	self.bands = {
 		melee = tex(view, "ARTWORK", 0, 0.2, 0.8, 0.2, 0.30),
@@ -346,20 +414,32 @@ function UI:CreateView(f)
 	}
 	self.marks = {}
 	for _, yd in ipairs({ "melee", "min", 15, 20, 25, 30, 35 }) do
-		local line = tex(view, "ARTWORK", 1, 1, 1, 1, 0.25)
-		line:SetHeight(1)
+		local line
+		if view.CreateLine then
+			line = view:CreateLine(nil, "ARTWORK", nil, 1)
+			line:SetThickness(1)
+			line:SetColorTexture(1, 1, 1, 0.25)
+		else
+			line = tex(view, "ARTWORK", 1, 1, 1, 1, 0.25)
+			line:SetHeight(1)
+		end
 		self.marks[#self.marks + 1] = { yd = yd, line = line, label = text(view, "GameFontDisableSmall") }
 	end
 
 	local d = {}
 	self.dummy = d
-	d.shadow = tex(view, "ARTWORK", 2, 0, 0, 0, 0.45)
-	d.base = tex(view, "ARTWORK", 3, 0.25, 0.17, 0.08, 1)
-	d.post = tex(view, "ARTWORK", 3, 0.42, 0.28, 0.13, 1)
-	d.arms = tex(view, "ARTWORK", 4, 0.42, 0.28, 0.13, 1)
-	d.body = tex(view, "ARTWORK", 5, 0.78, 0.66, 0.38, 1)
-	d.belt = tex(view, "ARTWORK", 6, 0.35, 0.22, 0.1, 1)
-	d.head = tex(view, "ARTWORK", 5, 0.82, 0.71, 0.42, 1)
+	-- Its own layer, so it can draw in front of or behind your model.
+	local df = CreateFrame("Frame", nil, view)
+	self.dummyFrame = df
+	df:SetAllPoints()
+	df:SetFrameLevel(view:GetFrameLevel() + 1)
+	d.shadow = tex(df, "ARTWORK", 2, 0, 0, 0, 0.45)
+	d.base = tex(df, "ARTWORK", 3, 0.25, 0.17, 0.08, 1)
+	d.post = tex(df, "ARTWORK", 3, 0.42, 0.28, 0.13, 1)
+	d.arms = tex(df, "ARTWORK", 4, 0.42, 0.28, 0.13, 1)
+	d.body = tex(df, "ARTWORK", 5, 0.78, 0.66, 0.38, 1)
+	d.belt = tex(df, "ARTWORK", 6, 0.35, 0.22, 0.1, 1)
+	d.head = tex(df, "ARTWORK", 5, 0.82, 0.71, 0.42, 1)
 	d.parts = { "body", "head" }
 	d.flash, d.shake = 0, 0
 
@@ -383,6 +463,27 @@ function UI:CreateView(f)
 	model:SetSize(190, 240)
 	model:SetPoint("BOTTOM", view, "BOTTOM", -170, -18)
 	model:SetFrameLevel(view:GetFrameLevel() + 2)
+
+	-- Camera view button (top right of the view).
+	self.viewBtn = button(view, "", 104, function() UI:SetView() end)
+	self.viewBtn:SetSize(104, 18)
+	self.viewBtn:SetPoint("TOPRIGHT", -6, -6)
+	self.viewBtn:SetFrameLevel(view:GetFrameLevel() + 8)
+	self:SetView(ns.db.viewAngle or 0)
+
+	-- Sideways toggle: which way the turn / strafe keys take you.
+	self.sideBtn = button(view, "", 104, function() UI:SetSideIn() end)
+	self.sideBtn:SetSize(104, 18)
+	self.sideBtn:SetPoint("TOPRIGHT", self.viewBtn, "BOTTOMRIGHT", 0, -2)
+	self.sideBtn:SetFrameLevel(view:GetFrameLevel() + 8)
+	self.sideBtn:SetScript("OnEnter", function(b)
+		GameTooltip:SetOwner(b, "ANCHOR_LEFT")
+		GameTooltip:AddLine("Standing sideways")
+		GameTooltip:AddLine("Which way your turn and strafe keys take you: left goes in (toward the target) or left goes out. "
+			.. "Turn keys turn you a quarter (turn back to face the target to shoot or swing). Strafe keys don't turn you: you move in or out at full speed with the target still in front.", 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	self.sideBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 	self.modelAnim, self.modelFacing = nil, nil
 
 	local fx = CreateFrame("Frame", nil, view)
@@ -496,62 +597,199 @@ function UI:CreateView(f)
 	self.lightText:SetPoint("BOTTOM", rbox, "TOP", 0, 3)
 end
 
-local function placeBand(view, t, zFar, zNear, halfW)
-	if zFar <= Z_MIN + 0.05 or zNear >= zFar then t:Hide(); return end
-	zNear = max(zNear, Z_MIN)
-	local xn1, yn = project(zNear, -halfW, 0)
-	local xn2 = project(zNear, halfW, 0)
-	local xf1, yf = project(zFar, -halfW, 0)
-	if yf - yn < 1 then yf = yn + 1 end
+-- A patch of ground: lane yards y1..y2 (from the boss), sideways -halfW..halfW
+-- (centred on cx). Clipped where it runs under the bottom of the view, then
+-- drawn as a trapezoid (its near and far edges are level on screen in every view).
+local function placeBand(view, t, y1, y2, halfW, cx)
+	cx = cx or 0
+	local x1, x2 = cx - halfW, cx + halfW
+	if y2 <= y1 then t:Hide(); return end
+	local zmin = Z_MIN
+	if CAM.fx == 0 then
+		-- Looking along the lane: depth changes with y.
+		local za, zb = toCam(0, y1), toCam(0, y2)
+		if za < zmin and zb < zmin then t:Hide(); return end
+		if za < zmin then y1 = y1 + (y2 - y1) * (zmin - za) / (zb - za)
+		elseif zb < zmin then y2 = y1 + (y2 - y1) * (zmin - za) / (zb - za) end
+	else
+		-- Looking across the lane: depth changes with x.
+		local za, zb = toCam(x1, 0), toCam(x2, 0)
+		if za < zmin and zb < zmin then t:Hide(); return end
+		if za < zmin then x1 = x1 + (x2 - x1) * (zmin - za) / (zb - za)
+		elseif zb < zmin then x2 = x1 + (x2 - x1) * (zmin - za) / (zb - za) end
+	end
+	local pts = {}
+	for i, c in ipairs({ { x1, y1 }, { x2, y1 }, { x1, y2 }, { x2, y2 } }) do
+		local px, py = projectW(c[1], c[2], 0)
+		pts[i] = { px, py }
+	end
+	table.sort(pts, function(a, b) return a[2] < b[2] end)
+	local ll, lr = pts[1], pts[2]
+	if ll[1] > lr[1] then ll, lr = lr, ll end
+	local ul, ur = pts[3], pts[4]
+	if ul[1] > ur[1] then ul, ur = ur, ul end
+	local minX, maxX = min(ll[1], ul[1]), max(lr[1], ur[1])
+	local minY, maxY = min(ll[2], lr[2]), max(ul[2], ur[2])
+	if maxY - minY < 1 then maxY = minY + 1 end
+	if maxX - minX < 1 then maxX = minX + 1 end
 	t:ClearAllPoints()
-	t:SetPoint("BOTTOMLEFT", view, "BOTTOMLEFT", xn1, yn)
-	t:SetPoint("TOPRIGHT", view, "BOTTOMLEFT", xn2, yf)
+	t:SetPoint("BOTTOMLEFT", view, "BOTTOMLEFT", minX, minY)
+	t:SetPoint("TOPRIGHT", view, "BOTTOMLEFT", maxX, maxY)
 	if t.SetVertexOffset then
-		local inset = xf1 - xn1
-		t:SetVertexOffset(1, inset, 0)
-		t:SetVertexOffset(3, -inset, 0)
+		t:SetVertexOffset(1, ul[1] - minX, ul[2] - maxY)
+		t:SetVertexOffset(2, ll[1] - minX, ll[2] - minY)
+		t:SetVertexOffset(3, ur[1] - maxX, ur[2] - maxY)
+		t:SetVertexOffset(4, lr[1] - maxX, lr[2] - minY)
 	end
 	t:Show()
 end
 
-local function placeRect(view, t, z, x1, x2, h1, h2, dx)
-	local ax, ay = project(z, x1, h1)
-	local bx, by = project(z, x2, h2)
+-- An upright billboard standing at world (wx, wy): sideways x1..x2 yards from
+-- its centre, heights h1..h2.
+local function placeRect(view, t, wx, wy, x1, x2, h1, h2, dx)
+	local px, _, sc, z = projectW(wx, wy, 0)
 	dx = dx or 0
+	local ax, bx = px + x1 * sc, px + x2 * sc
+	local ay, by = HORIZON - (CAM_H - h1) * sc, HORIZON - (CAM_H - h2) * sc
 	t:ClearAllPoints()
 	t:SetPoint("BOTTOMLEFT", view, "BOTTOMLEFT", ax + dx, ay)
 	t:SetPoint("TOPRIGHT", view, "BOTTOMLEFT", max(bx, ax + 1) + dx, max(by, ay + 1))
 end
 
+-- Your model: where you stand, sized by distance (the default view keeps the
+-- original 190 x 240 frame just left of centre).
+function UI:PlaceModel()
+	local m = self.model
+	if not m then return end
+	local px, gy, sc = projectW(PLAYER_X, self.eng.dist, 0)
+	local k = sc / 100
+	local w, h = floor(190 * k + 0.5), floor(240 * k + 0.5)
+	local key = floor(px) .. ":" .. floor(gy) .. ":" .. w
+	if key == self.modelPlace then return end
+	self.modelPlace = key
+	m:ClearAllPoints()
+	m:SetSize(max(20, w), max(24, h))
+	m:SetPoint("BOTTOM", self.view, "BOTTOMLEFT", px, gy - 43 * k)
+end
+
+-- Where the camera is this frame (smoothly following you in the side views).
+function UI:UpdateCamera(dt)
+	local eng = self.eng
+	local a = ns.db.viewAngle or 0
+	local d = eng.dist
+	CAM.angle = a
+	local camH, hor
+	if a == 0 then
+		camH, hor = 1.6, VIEW_H - 65
+		CAM.cx, CAM.cy, CAM.fx, CAM.fy = 0, d + CAM_BACK, 0, -1
+	elseif a == 180 then
+		-- Behind and a little to the side of the boss, so it doesn't hide you.
+		camH, hor = 2.2, VIEW_H - 65
+		CAM.cx, CAM.cy, CAM.fx, CAM.fy = -1.0, -8, 0, 1
+	else
+		-- Higher up, so the lane (seen side on) isn't a thin strip.
+		camH, hor = 3.5, floor(VIEW_H * 0.75)
+		-- Side views: frame the boss and you (and the shooting spot), a few
+		-- yards spare at each end; only moves once you're past the spot.
+		local far = max(d, eng:Spot() + 1.5)
+		local half = far / 2 + 2.5
+		local want = half * FOCAL / (VIEW_W / 2) -- distance that fits `half` yards each side
+		local cy = far / 2
+		local k = min(1, (dt or 1) * 4)
+		self.camL = self.camL and (self.camL + (want - self.camL) * k) or want
+		self.camY = self.camY and (self.camY + (cy - self.camY) * k) or cy
+		if a == 90 then CAM.cx, CAM.fx = -self.camL, 1 else CAM.cx, CAM.fx = self.camL, -1 end
+		CAM.cy, CAM.fy = self.camY, 0
+	end
+	if a == 0 or a == 180 then self.camL, self.camY = nil, nil end
+	CAM.rx, CAM.ry = -CAM.fy, CAM.fx
+	if camH ~= CAM_H or hor ~= HORIZON then
+		CAM_H, HORIZON = camH, hor
+		Z_MIN = CAM_H * FOCAL / HORIZON + 0.05
+		self:LayoutGround()
+	end
+end
+
+-- Sky, ground and horizon line follow the camera's horizon.
+function UI:LayoutGround()
+	local g = self.groundTex
+	if not g then return end
+	g.sky:ClearAllPoints()
+	g.sky:SetPoint("TOPLEFT"); g.sky:SetPoint("BOTTOMRIGHT", self.view, "TOPRIGHT", 0, -(VIEW_H - HORIZON))
+	g.ground:ClearAllPoints()
+	g.ground:SetPoint("BOTTOMLEFT"); g.ground:SetPoint("TOPRIGHT", self.view, "BOTTOMRIGHT", 0, HORIZON)
+	g.line:ClearAllPoints()
+	g.line:SetPoint("LEFT", self.view, "BOTTOMLEFT", 0, HORIZON)
+	g.line:SetPoint("RIGHT", self.view, "BOTTOMRIGHT", 0, HORIZON)
+end
+
+-- Left = in / left = out (nil: swap).
+function UI:SetSideIn(v)
+	local cur = ns.db.settings.sideIn or "left"
+	v = v or (cur == "left" and "right" or "left")
+	ns.db.settings.sideIn = v
+	if self.eng then self.eng.s.sideIn = v end
+	self:RefreshSide()
+end
+
+function UI:RefreshSide()
+	if not self.sideBtn then return end
+	local leftIn = (ns.db.settings.sideIn or "left") ~= "right"
+	self.sideBtn:SetText(leftIn and "Left = in" or "Left = out")
+end
+
+function UI:SetView(angle)
+	if angle == nil then
+		local cur = ns.db.viewAngle or 0
+		angle = (cur + 90) % 360
+	end
+	ns.db.viewAngle = angle
+	self.camL, self.camY, self.modelFacing = nil, nil, nil
+	if self.viewBtn then self.viewBtn:SetText("View: " .. (UI.VIEW_NAMES[angle] or angle)) end
+end
+
 function UI:DrawScene()
 	local eng, s, view = self.eng, self.eng.s, self.view
-	local D = eng.dist + CAM_BACK
-	local function z(yd) return D - yd end
+	self:UpdateCamera(self.lastDt)
 	local spot = eng:Spot()
+	local side = CAM.fx ~= 0
 
 	local colors = ns.db.worldColors
 	if colors then
-		placeBand(view, self.bands.melee, z(0), z(s.meleeRange), LANE)
-		placeBand(view, self.bands.dead, z(s.meleeRange), z(s.minRange), LANE)
-		placeBand(view, self.bands.spot, z(s.minRange), z(spot + 0.5), LANE)
-		placeBand(view, self.bands.range, z(spot + 0.5), z(s.maxRange), LANE)
+		placeBand(view, self.bands.melee, 0, s.meleeRange, LANE)
+		placeBand(view, self.bands.dead, s.meleeRange, s.minRange, LANE)
+		placeBand(view, self.bands.spot, s.minRange, spot + 0.5, LANE)
+		placeBand(view, self.bands.range, spot + 0.5, s.maxRange, LANE)
 	else
 		for _, b in pairs(self.bands) do b:Hide() end
 	end
 
 	for _, m in ipairs(self.marks) do
 		local yd = (m.yd == "min" and s.minRange) or (m.yd == "melee" and s.meleeRange) or m.yd
-		local zz = z(yd)
-		if colors and zz > Z_MIN then
-			local x1, y = project(zz, -LANE, 0)
-			local x2 = project(zz, LANE, 0)
+		local zz = toCam(0, yd)
+		local ax, ay = projectW(-LANE, yd, 0)
+		local bx, by = projectW(LANE, yd, 0)
+		local visible = colors and (side and (ax >= -20 and ax <= VIEW_W + 20) or (not side and zz > Z_MIN))
+		if visible then
 			m.line:ClearAllPoints()
-			m.line:SetPoint("LEFT", view, "BOTTOMLEFT", x1, y)
-			m.line:SetPoint("RIGHT", view, "BOTTOMLEFT", x2, y)
+			if m.line.SetStartPoint then
+				m.line:SetStartPoint("BOTTOMLEFT", view, ax, ay)
+				m.line:SetEndPoint("BOTTOMLEFT", view, bx, by)
+			else
+				m.line:SetPoint("LEFT", view, "BOTTOMLEFT", min(ax, bx), ay)
+				m.line:SetPoint("RIGHT", view, "BOTTOMLEFT", max(ax, bx), ay)
+			end
 			m.line:Show()
 			m.label:SetText(("%gyd"):format(floor(yd * 100 + 0.5) / 100))
 			m.label:ClearAllPoints()
-			m.label:SetPoint("RIGHT", view, "BOTTOMLEFT", x1 - 4, y)
+			if side then
+				-- Under the near end of the line.
+				local nx, ny = ax, ay
+				if by < ay then nx, ny = bx, by end
+				m.label:SetPoint("TOP", view, "BOTTOMLEFT", nx, ny - 2)
+			else
+				m.label:SetPoint("RIGHT", view, "BOTTOMLEFT", min(ax, bx) - 4, ay)
+			end
 			m.label:Show()
 		else
 			m.line:Hide(); m.label:Hide()
@@ -561,27 +799,39 @@ function UI:DrawScene()
 	local d = self.dummy
 	local dx = 0
 	if d.shake > 0 then dx = sin(d.shake * 60) * d.shake * 14 end
-	local X = DUMMY_X
+	local X, Y = DUMMY_X, 0
 	local big = s.targetSize == "large" and 1.35 or 1
-	placeRect(view, d.shadow, D, X - 0.7 * big, X + 0.7 * big, -0.05, 0.03)
-	placeRect(view, d.base, D, X - 0.45 * big, X + 0.45 * big, 0, 0.12)
-	placeRect(view, d.post, D, X - 0.09 * big, X + 0.09 * big, 0.1, 1.0 * big, dx * 0.4)
-	placeRect(view, d.body, D, X - 0.38 * big, X + 0.38 * big, 0.85 * big, 1.7 * big, dx)
-	placeRect(view, d.belt, D, X - 0.39 * big, X + 0.39 * big, 1.05 * big, 1.13 * big, dx)
-	placeRect(view, d.arms, D, X - 0.85 * big, X + 0.85 * big, 1.42 * big, 1.54 * big, dx)
-	placeRect(view, d.head, D, X - 0.22 * big, X + 0.22 * big, 1.74 * big, 2.15 * big, dx)
+	-- Seen from the side the dummy is thinner (its arms point along your view).
+	local w = side and 0.55 or 1
+	placeRect(view, d.shadow, X, Y, -0.7 * big, 0.7 * big, -0.05, 0.03)
+	placeRect(view, d.base, X, Y, -0.45 * big, 0.45 * big, 0, 0.12)
+	placeRect(view, d.post, X, Y, -0.09 * big, 0.09 * big, 0.1, 1.0 * big, dx * 0.4)
+	placeRect(view, d.body, X, Y, -0.38 * big * w, 0.38 * big * w, 0.85 * big, 1.7 * big, dx)
+	placeRect(view, d.belt, X, Y, -0.39 * big * w, 0.39 * big * w, 1.05 * big, 1.13 * big, dx)
+	placeRect(view, d.arms, X, Y, -0.85 * big * (side and 0.25 or 1), 0.85 * big * (side and 0.25 or 1), 1.42 * big, 1.54 * big, dx)
+	placeRect(view, d.head, X, Y, -0.22 * big, 0.22 * big, 1.74 * big, 2.15 * big, dx)
+	-- The dummy draws in front of you when it's the nearer one (boss-side view).
+	local zd = toCam(X, Y)
+	local zp = toCam(PLAYER_X, eng.dist)
+	local front = zd < zp
+	if front ~= self.dummyFront then
+		self.dummyFront = front
+		self.dummyFrame:SetFrameLevel(view:GetFrameLevel() + (front and 4 or 1))
+	end
 	local fl = d.flash
 	for _, k in ipairs(d.parts) do
 		if fl > 0 then d[k]:SetVertexColor(1, 1 - fl * 0.5, 1 - fl * 0.7) else d[k]:SetVertexColor(1, 1, 1) end
 	end
-	self.dummyChestX, self.dummyChestY = project(D, X, 1.3)
-	self.dummyHeadX, self.dummyHeadY = project(D, X, 2.3 * big)
+	self.dummyChestX, self.dummyChestY = projectW(X, Y, 1.3)
+	self.dummyHeadX, self.dummyHeadY = projectW(X, Y, 2.3 * big)
+	self.playerBowX, self.playerBowY = projectW(PLAYER_X + 0.2, eng.dist, 1.0)
+	self:PlaceModel()
 
 	-- Targeting circle: a patch of ground `radius` yards around the aimed point.
 	local tg = self.targeting
 	if tg and tg.point then
 		local r = tg.radius
-		placeBand(view, self.reticle, z(tg.point - r), z(tg.point + r), r)
+		placeBand(view, self.reticle, tg.point - r, tg.point + r, r, DUMMY_X)
 		local hits = tg.point <= r + eng:BossReach()
 		local inRange = math.abs(eng.dist - tg.point) <= tg.range
 		if not inRange then self.reticle:SetColorTexture(1, 0.2, 0.2, 0.45)
@@ -617,7 +867,9 @@ function UI:CursorPoint()
 	local vx, vy = x / sc - view:GetLeft(), y / sc - view:GetBottom()
 	if vx < 0 or vx > VIEW_W or vy < 0 or vy >= HORIZON - 2 then return nil end
 	local zz = CAM_H * FOCAL / (HORIZON - vy)
-	return (self.eng.dist + CAM_BACK) - zz
+	local lat = (vx - VIEW_W / 2) * zz / FOCAL
+	-- The ground point under the mouse, back in world coordinates: its lane yards.
+	return CAM.cy + CAM.fy * zz + CAM.ry * lat
 end
 
 function UI:BeginTargeting(id)
@@ -726,19 +978,16 @@ function UI:CreateHud(f)
 	tlLabel:SetPoint("TOPLEFT", tl, "BOTTOMLEFT", 0, -2)
 	tlLabel:SetText("next " .. TIMELINE_SECS .. "s:  |cff5aa5ffAuto Shot|r  |cffff8c26swing|r  shaded = stand still")
 
-	-- Ability grid.
-	self.abilities = {}
-	for r, row in ipairs(GRID) do
-		for c, id in ipairs(row) do
-			self:CreateAbility(f, id, r, c)
-		end
-	end
+	-- Extra action bars (Bars.lua); where the ability grid used to be.
+	ns.Bars.CreateExtra(self, f)
 
-	self.stats = text(f, "GameFontHighlightSmall")
-	self.stats:SetPoint("TOPLEFT", tl, "BOTTOMLEFT", 0, -18)
+	-- Free-mode averages (or the wasted-time line if asked for) sit in the
+	-- view's bottom-left corner, only while a drill runs.
+	self.stats = text(self.fx, "GameFontHighlightSmall")
+	self.stats:SetPoint("BOTTOMLEFT", self.view, "BOTTOMLEFT", 8, 6)
 	self.stats:SetJustifyH("LEFT")
 	self.stats:SetSpacing(2)
-	self.stats:SetWidth(FRAME_W - 24)
+	self.stats:SetWidth(VIEW_W - 170)
 
 	self.help = text(f, "GameFontDisableSmall")
 	self.help:SetPoint("BOTTOMLEFT", 12, 66)
@@ -746,7 +995,7 @@ function UI:CreateHud(f)
 	self.help:SetJustifyH("LEFT")
 
 	-- Two rows of buttons.
-	local w1, w2 = 86, 78
+	local w1, w2 = 86, 66
 	self.startBtn = button(f, "Start", 70, function() UI:StartOrPause() end)
 	self.startBtn:SetPoint("BOTTOMLEFT", 12, 38)
 	self.endBtn = button(f, "End", 46, function() UI:EndDrill() end)
@@ -765,6 +1014,7 @@ function UI:CreateHud(f)
 	local row2 = {
 		{ "Keybinds", function() ns.Keybinds.Open() end },
 		{ "Macros", function() ns.Macros.Open() end },
+		{ "Bars", function() ns.Bars.Open() end },
 		{ "Settings", function() ns.Settings.Open() end },
 		{ "Challenges", function() ns.Challenges.Open() end },
 		{ "Tutorial", function() ns.Tutorial.Start() end },
@@ -781,14 +1031,20 @@ function UI:CreateHud(f)
 	self:LayoutBars()
 end
 
-function UI:CreateAbility(f, id, r, c)
-	local b = CreateFrame("Button", nil, f)
-	b:SetSize(ICON, ICON)
-	b:SetPoint("TOPLEFT", self.shotBar, "TOPRIGHT", 16 + (c - 1) * (ICON + 4), -(r - 1) * (ICON + 6))
+-- An action button: icon, cooldown, key, glow, "on" light. Used for the extra
+-- bars and for the overlays on your real action bars. b.id is its action.
+function UI:CreateSlot(parent, size)
+	local b = CreateFrame("Button", nil, parent)
+	size = size or ICON
+	b:SetSize(size, size)
+	b.size = size
+	b.bg = tex(b, "BACKGROUND", 0, 0, 0, 0, 0.5)
+	b.bg:SetAllPoints()
 	b.icon = b:CreateTexture(nil, "ARTWORK")
 	b.icon:SetAllPoints()
-	local a = ns.Data.abilities[id]
-	b.icon:SetTexture(id == "autoshot" and "Interface\\Icons\\Ability_Whirlwind" or (a and a.icon))
+	b.tint = tex(b, "ARTWORK", 1, 0.1, 0.3, 1, 0.45) -- not enough mana (blue), out of range (red)
+	b.tint:SetAllPoints()
+	b.tint:Hide()
 	b.cd = tex(b, "ARTWORK", 2, 0, 0, 0, 0.7)
 	b.cd:SetPoint("BOTTOMLEFT"); b.cd:SetPoint("BOTTOMRIGHT")
 	b.cdText = text(b, "GameFontHighlight", 13)
@@ -808,20 +1064,93 @@ function UI:CreateAbility(f, id, r, c)
 	b.on:SetSize(6, 6)
 	b.on:SetPoint("TOPLEFT", 2, -2)
 	b.on:Hide()
-	b.id = id
-	b:SetScript("OnClick", function() UI:DoAction(id) end)
+	b:SetScript("OnClick", function(self) if self.id then UI:DoAction(self.id) end end)
 	b:SetScript("OnEnter", function(self)
-		if not GameTooltip then return end
+		if not GameTooltip or not self.id then return end
+		local id = self.id
 		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText(abilityName(id))
-		local tip = id == "autoshot" and "Turns Auto Shot on (it toggles, like the spell). Your melee attack turns it off." or (a and a.tip)
+		local a = ns.Data.abilities[id]
+		local tip = (id == "autoshot" and "Turns Auto Shot on (it toggles, like the spell). Your melee attack turns it off.")
+			or (id == "attack" and "Turns your melee auto attack on or off, like the game's Attack. Starting Auto Shot turns it off.")
+			or (a and a.tip)
+		local mi = tonumber(id:match("^m(%d+)$"))
+		if mi and ns.db.macros[mi] then tip = ns.db.macros[mi].body end
 		if tip then GameTooltip:AddLine(tip, 1, 1, 1, true) end
 		local k = keyLabel(id)
 		if k ~= "" then GameTooltip:AddLine("Key: " .. k, 0.7, 0.7, 0.7) end
+		if self.hint then GameTooltip:AddLine(self.hint, 0.6, 0.6, 0.6, true) end
 		GameTooltip:Show()
 	end)
 	b:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-	self.abilities[id] = b
+	return b
+end
+
+-- Put action `id` (or nothing) on slot button b.
+function UI:SetSlotAction(b, id)
+	b.id = id
+	if id then
+		b.icon:SetTexture(UI.ActionIcon(id))
+		b.icon:Show()
+		b.bind:SetText(keyLabel(id))
+	else
+		b.icon:Hide()
+		b.bind:SetText("")
+		b.cd:Hide(); b.cdText:SetText(""); b.tint:Hide(); b.on:Hide()
+		for _, g in ipairs(b.glow) do g:Hide() end
+	end
+end
+
+-- Cooldown, mana / range tint, "on" light and coach glow for one slot.
+function UI:UpdateSlot(b, adv, pulse)
+	local id = b.id
+	if type(id) ~= "string" then return end
+	local eng, s = self.eng, self.eng.s
+	if not self:ActionAvailable(id) then
+		b.icon:SetDesaturated(true); b:SetAlpha(0.35)
+		b.cd:Hide(); b.cdText:SetText(""); b.tint:Hide(); b.on:Hide()
+		for _, g in ipairs(b.glow) do g:Hide() end
+		return
+	end
+	b:SetAlpha(1)
+	-- A macro shows the state of the first thing it casts.
+	local mi = tonumber(id:match("^m(%d+)$"))
+	local sid = mi and ns.Macros.FirstAction(mi) or id
+	local a = ns.Data.abilities[sid]
+	local left, total = 0, 1
+	if sid == "raptor" then
+		left, total = eng.raptorCD, s.raptorCD
+	elseif a then
+		left = eng:CooldownLeft(sid)
+		total = a.groupCd and left <= a.groupCd and a.groupCd or (a.cd or 1)
+		if a.gcd and eng.gcdLeft > left then left, total = eng.gcdLeft, s.gcd end
+	end
+	self:SetCooldown(b, left, total)
+	if sid == "mongoose" and eng.mongooseLit <= 0 then b.icon:SetDesaturated(true) end
+	-- Blue: not enough mana. Red: out of range / too close (like the game).
+	local why = a and eng.running and eng:Blocker(sid, true, false)
+	if why == "Not enough mana" then
+		b.tint:SetColorTexture(0.1, 0.3, 1, 0.5); b.tint:Show()
+	elseif why == "Out of range" or why == "Target too close" then
+		b.tint:SetColorTexture(1, 0.1, 0.1, 0.45); b.tint:Show()
+	else
+		b.tint:Hide()
+	end
+	if sid == "raptor" or sid == "attack" then
+		if eng.meleeOn then b.on:Show() else b.on:Hide() end
+	elseif sid == "autoshot" then
+		if eng.autoShotOn then b.on:Show() else b.on:Hide() end
+	elseif a and a.aura and eng.auras[a.aura.key] then b.on:Show()
+	elseif a and a.buff and (eng.buffs[a.buff] or 0) > 0 then b.on:Show()
+	else b.on:Hide() end
+	local queued = (sid == "raptor" and eng.raptorQueued) or eng.queued == sid or (self.targeting and self.targeting.id == sid)
+	local hint = ns.db.coach and eng.running and (adv == sid or (not eng:Rotation() and sid ~= "autoshot" and eng:Ready(sid)
+		and (sid ~= "raptor" or eng.dist <= s.meleeRange) and (sid ~= "wingclip" or not eng:MeleeSoon())) or (sid == "autoshot" and eng:Ready("autoshot")))
+	for _, g in ipairs(b.glow) do
+		if queued then g:Show(); g:SetAlpha(1)
+		elseif hint then g:Show(); g:SetAlpha(pulse)
+		else g:Hide() end
+	end
 end
 
 -- Appel's dead-zone meter constants (Bands.lua).
@@ -1090,7 +1419,7 @@ function UI:OnEngineEvent(ev, a, b, c, d, e)
 		self.err:SetText(a)
 		self.err.t = 0
 	elseif ev == "finish" then
-		eng.input.fwd, eng.input.back = false, false
+		for k in pairs(eng.input) do eng.input[k] = false end
 		self:CancelTargeting()
 		self:ShowResults(a)
 		self:RefreshButtons()
@@ -1115,6 +1444,10 @@ function UI:DoAction(action)
 		self:StartOrPause()
 	elseif action == "enddrill" then
 		self:EndDrill()
+	elseif action == "camera" then
+		self:SetView()
+	elseif action == "sideswap" then
+		self:SetSideIn()
 	elseif action == "restart" then
 		self:RestartDrill()
 	else
@@ -1160,7 +1493,7 @@ function UI:OnKey(key, down)
 		if a and KB.HELD[a] then action = a end
 	end
 	local live = eng.running and not eng.paused
-	local always = action == "start" or action == "restart" or (action == "enddrill" and eng.running)
+	local always = action == "start" or action == "restart" or action == "camera" or action == "sideswap" or (action == "enddrill" and eng.running)
 	if not action or (not live and not always) then
 		setProp(f, true)
 		return
@@ -1175,7 +1508,7 @@ function UI:OnWheel(delta)
 	if KB.capturing then KB.Capture(key); return end
 	local action = self.keymap[KB.KeyString(key)]
 	if action and not KB.HELD[action] then
-		if action == "start" or action == "restart" or (action == "enddrill" and self.eng.running)
+		if action == "start" or action == "restart" or action == "camera" or (action == "enddrill" and self.eng.running)
 			or (self.eng.running and not self.eng.paused) then self:DoAction(action) end
 	end
 end
@@ -1253,7 +1586,7 @@ function UI:EndDrill()
 	if not eng or not eng.running or self:PanelOpen() then return end
 	ns.Tutorial.Stop()
 	if self.targeting then self:CancelTargeting() end
-	eng.input.fwd, eng.input.back = false, false
+	for k in pairs(eng.input) do eng.input[k] = false end
 	eng:SetPaused(false)
 	eng:Finish()
 	self:RefreshButtons()
@@ -1319,13 +1652,8 @@ function UI:RefreshButtons()
 	self.encBtn:SetText(ENC_LABEL[s.encounter] or s.encounter)
 	self.coachBtn:SetText("Coach: " .. (ns.db.coach and "On" or "|cff999999Off|r"))
 	local rot = s.mode == "rotation"
-	for id, b in pairs(self.abilities) do
-		local shown = rot or id == "raptor" or id == "autoshot" or (id == "kick" and s.useKick) or (id == "mongoose" and s.useMongoose)
-			or (id == "mark" and not s.markAlways) or id == "wingclip"
-		if id == "autoshot" and not s.needAutoShot then shown = false end
-		if shown then b:Show() else b:Hide() end
-		b.bind:SetText(keyLabel(id))
-	end
+	ns.Bars.Refresh()
+	self:RefreshSide()
 	if rot then self.manaBar:Show(); self.gcdBar:Show() else self.manaBar:Hide(); self.gcdBar:Hide() end
 	local KB, parts = ns.Keybinds, {}
 	for _, a in ipairs(KB.AllActions()) do
@@ -1342,9 +1670,12 @@ end
 
 function UI:OnShow()
 	if InCombatLockdown() then self.frame:EnableKeyboard(false) else self.frame:EnableKeyboard(true) end
-	if ns.db.readCharacter and not self.eng.running then
-		if ns.Stats.Apply(true) then self:NewEngine() end
+	-- Your WoW keybinds, then a fresh engine with your gear and mana as they are now.
+	if not self.eng.running then
+		if ns.db.autoKeys ~= false and not InCombatLockdown() then ns.Keybinds.FindGameKeys(false) end
+		self:NewEngine()
 	end
+	ns.Bars.ScanReal()
 	local m = self.model
 	if m.SetUnit then
 		m:SetUnit("player")
@@ -1356,8 +1687,9 @@ function UI:OnShow()
 end
 
 function UI:OnHide()
+	ns.Bars.HideReal()
 	if self.eng then
-		self.eng.input.fwd, self.eng.input.back = false, false
+		for k in pairs(self.eng.input) do self.eng.input[k] = false end
 		self.eng:SetPaused(true)
 	end
 	self:CancelTargeting()
@@ -1369,7 +1701,7 @@ end
 function UI:OnCombat(inCombat)
 	if not self.frame then return end
 	if inCombat then
-		self.eng.input.fwd, self.eng.input.back = false, false
+		for k in pairs(self.eng.input) do self.eng.input[k] = false end
 		self.eng:SetPaused(true)
 		self.frame:EnableKeyboard(false)
 		self:CancelTargeting()
@@ -1426,7 +1758,7 @@ local ARROW_TIME, SLASH_TIME, FLOAT_TIME, BOOM_TIME = 0.22, 0.18, 1.0, 0.35
 
 function UI:UpdateEffects(dt)
 	local fx = self.fx
-	local sx, sy = VIEW_W / 2 - 150, 105
+	local sx, sy = self.playerBowX or (VIEW_W / 2 - 150), self.playerBowY or 105
 	local ex, ey = self.dummyChestX, self.dummyChestY
 	for _, a in ipairs(self.arrows) do
 		if a.t >= 0 then
@@ -1467,8 +1799,8 @@ function UI:UpdateEffects(dt)
 		else
 			local bx, by = ex, ey - 20
 			if self.boomPoint then
-				local zz = self.eng.dist + CAM_BACK - self.boomPoint
-				if zz > Z_MIN then bx, by = project(zz, DUMMY_X, 0.3) end
+				local zz = toCam(DUMMY_X, self.boomPoint)
+				if zz > Z_MIN then bx, by = projectW(DUMMY_X, self.boomPoint, 0.3) end
 			end
 			bm:ClearAllPoints()
 			bm:SetSize(30 + 90 * p, 30 + 60 * p)
@@ -1502,7 +1834,7 @@ end
 
 -- Character animations (the client's AnimationData ids, the same since 1.x).
 local ANIM = {
-	stand = 0, walk = 4, run = 5, backpedal = 13,
+	stand = 0, walk = 4, run = 5, backpedal = 13, strafeLeft = 11, strafeRight = 12,
 	attack2H = 18, attack2HL = 19, ready2H = 27, ready2HL = 28,
 	readyBow = 29, attackBow = 46, fireBow = 47, readyRifle = 48, attackRifle = 49,
 	readySpell = 51, castSpell = 53,
@@ -1602,7 +1934,11 @@ function UI:UpdateModel()
 	local anim, d = ANIM.stand, eng.dist
 	local one = self.modelOneShot
 	if one and (one.eng ~= eng or eng.t >= one.untilT or eng.t < one.untilT - 5) then one, self.modelOneShot = nil, nil end
-	if eng.dir < 0 then anim = ANIM.run
+	if eng.strafe then
+		-- Strafing: sidestep while still facing the target.
+		local left = (eng.strafe < 0) == (s.sideIn ~= "right")
+		anim = left and ANIM.strafeLeft or ANIM.strafeRight
+	elseif eng.dir < 0 then anim = ANIM.run
 	elseif eng.dir > 0 then anim = s.backpedal and ANIM.backpedal or ANIM.run
 	elseif combat and one then anim = one.anim
 	elseif combat and eng.casting then
@@ -1630,7 +1966,7 @@ function UI:UpdateModel()
 		if m.SetAnimation then pcall(m.SetAnimation, m, anim) end
 	end
 	-- Face away from the camera (toward the dummy); turning around shows you turning.
-	local facing = math.pi * (1 - eng.face)
+	local facing = (math.pi * (1 - eng.face) + math.rad(CAM.angle or 0)) % (2 * math.pi)
 	if facing ~= self.modelFacing and m.SetFacing then
 		self.modelFacing = facing
 		m:SetFacing(facing)
@@ -1731,6 +2067,7 @@ end
 -- per-frame update
 
 function UI:OnUpdate(dt)
+	self.lastDt = dt
 	local eng = self.eng
 	eng:Step(dt)
 	local s = eng.s
@@ -1915,41 +2252,12 @@ function UI:OnUpdate(dt)
 	-- Ability grid.
 	local pulse = 0.5 + 0.5 * sin(GetTime() * 10)
 	local adv = ns.db.coach and eng:Advice()
-	for id, b in pairs(self.abilities) do
-		if b:IsShown() then
-			local a = ns.Data.abilities[id]
-			local left, total = 0, 1
-			if id == "raptor" then
-				left, total = eng.raptorCD, s.raptorCD
-			elseif a then
-				left = eng:CooldownLeft(id)
-				total = a.groupCd and left <= a.groupCd and a.groupCd or (a.cd or 1)
-				if a.gcd and eng.gcdLeft > left then left, total = eng.gcdLeft, s.gcd end
-			end
-			self:SetCooldown(b, left, total)
-			if id == "mongoose" and eng.mongooseLit <= 0 then b.icon:SetDesaturated(true) end
-			if id == "raptor" then
-				if eng.meleeOn then b.on:Show() else b.on:Hide() end
-			elseif id == "autoshot" then
-				if eng.autoShotOn then b.on:Show() else b.on:Hide() end
-			elseif a and a.aura and eng.auras[a.aura.key] then b.on:Show()
-			elseif a and a.buff and (eng.buffs[a.buff] or 0) > 0 then b.on:Show()
-			else b.on:Hide() end
-			local queued = (id == "raptor" and eng.raptorQueued) or eng.queued == id or (self.targeting and self.targeting.id == id)
-			local hint = ns.db.coach and (adv == id or (not eng:Rotation() and id ~= "autoshot" and eng:Ready(id)
-				and (id ~= "raptor" or eng.dist <= s.meleeRange) and (id ~= "wingclip" or not eng:MeleeSoon())) or (id == "autoshot" and eng:Ready("autoshot")))
-			for _, g in ipairs(b.glow) do
-				if queued then g:Show(); g:SetAlpha(1)
-				elseif hint then g:Show(); g:SetAlpha(pulse)
-				else g:Hide() end
-			end
-		end
-	end
+	for _, b in ipairs(ns.Bars.AllSlots()) do self:UpdateSlot(b, adv, pulse) end
 
 	-- Live wasted time: only in the end report unless asked for (Settings > Display).
-	if eng.running and not ns.db.liveWaste then
-		if s.duration == 0 then self.stats:SetText(self:FreeLine())
-		else self.stats:SetText(eng.paused and "|cff999999Paused|r" or "") end
+	if not eng.running then self.stats:SetText(""); return end
+	if not ns.db.liveWaste then
+		self.stats:SetText(s.duration == 0 and self:FreeLine() or "")
 		return
 	end
 	local st = eng.st
@@ -1967,7 +2275,9 @@ end
 
 function UI:SetCooldown(b, left, total)
 	if left > 0 then
-		b.cd:SetHeight(max(1, ICON * min(1, left / max(total, 0.01))))
+		local h = (b.GetHeight and b:GetHeight()) or b.size or ICON
+		if type(h) ~= "number" or h <= 0 then h = b.size or ICON end
+		b.cd:SetHeight(max(1, h * min(1, left / max(total, 0.01))))
 		b.cd:Show()
 		b.cdText:SetText(left >= 60 and ("%dm"):format(math.ceil(left / 60)) or (left >= 1 and floor(left + 0.5) or ("%.1f"):format(left)))
 		b.icon:SetDesaturated(true)

@@ -45,6 +45,7 @@ Engine.DEFAULTS = {
 	backpedal         = false,
 	backpedalSpeed    = 4.5,
 	turnTime          = 0.25,     -- seconds to turn around (mouse turn); 0 = instant
+	sideIn            = "left",   -- standing sideways: "left" = left / strafe left goes in, "right" = it goes out
 	kickSpeedBonus    = 30,
 	kickSpeedTime     = 3,
 	meleeRange        = 5,        -- set from targetSize
@@ -133,7 +134,9 @@ function Engine:Reset()
 	self.running, self.paused, self.finished = false, false, false
 	self.dist = s.startDist
 	self.moving, self.dir = false, 0
-	self.face = 0               -- 0 = facing the target, 1 = turned away
+	self.face = 0               -- 0 = facing the target, 0.5 = sideways, 1 = turned away
+	self.side = false           -- turned sideways (turn keys)
+	self.strafe = false         -- strafing: -1 in, 1 out (still facing the target)
 	self.lockUntil = 0          -- knocked back: no control until then
 	self.buffs = {}             -- on you: rapidfire, frenzy
 	self.auras = {}             -- on the target: serpent, mark, immolation
@@ -380,20 +383,41 @@ function Engine:Tick(h)
 
 	-- Movement and facing. Walking out the "turn and run" way means turning
 	-- away first, and you must face the target again before shooting or swinging.
-	local dir = 0
+	-- Sideways: which way is in depends on how you stand (sideIn).
+	--   Turn keys: you turn a quarter, run at full speed, and must turn back
+	--   to face the target before you can shoot or swing.
+	--   Strafe keys: no turning at all. You keep the target in front of you
+	--   and move in or out at full speed, still able to shoot and swing.
+	local dir, side, strafe = 0, false, false
 	if self.t >= self.lockUntil then
-		if self.input.fwd and not self.input.back then dir = -1
-		elseif self.input.back and not self.input.fwd then dir = 1 end
+		local inp = self.input
+		if inp.fwd and not inp.back then dir = -1
+		elseif inp.back and not inp.fwd then dir = 1
+		else
+			local leftIn = s.sideIn ~= "right"
+			local SL, SR = inp.strafeleft, inp.straferight
+			local TL, TR = inp.turnleft, inp.turnright
+			if SL and not SR then dir, strafe = leftIn and -1 or 1, true
+			elseif SR and not SL then dir, strafe = leftIn and 1 or -1, true
+			elseif TL and not TR then dir, side = leftIn and -1 or 1, true
+			elseif TR and not TL then dir, side = leftIn and 1 or -1, true end
+		end
 	end
-	local wantFace = (dir > 0 and not s.backpedal) and 1 or 0
+	local wantFace = side and 0.5 or ((dir > 0 and not s.backpedal and not strafe) and 1 or 0)
 	if self.face ~= wantFace then
 		local step = s.turnTime > 0 and h / s.turnTime or 1
-		if wantFace > self.face then self.face = min(1, self.face + step) else self.face = max(0, self.face - step) end
+		if wantFace > self.face then self.face = min(wantFace, self.face + step) else self.face = max(wantFace, self.face - step) end
 	end
-	local canMove = (dir < 0 and self.face == 0) or (dir > 0 and (s.backpedal or self.face == 1))
+	local canMove
+	if side then canMove = self.face == 0.5
+	elseif strafe then canMove = self.face == 0
+	else canMove = (dir < 0 and self.face == 0) or (dir > 0 and (s.backpedal or self.face == 1)) end
+	self.side = side
+	self.strafe = strafe and canMove and dir or false -- -1 strafing in, 1 strafing out
 	local before = self.dist
 	if canMove then
-		self.dist = min(s.maxRange + 5, max(0.5, self.dist + dir * self:Speed(dir) * h))
+		local v = (side or strafe) and self:Speed(-1) or self:Speed(dir) -- sideways runs at full speed
+		self.dist = min(s.maxRange + 5, max(0.5, self.dist + dir * v * h))
 	end
 	cy.yards = cy.yards + abs(self.dist - before)
 	self.dir = canMove and dir or 0
@@ -742,6 +766,16 @@ function Engine:Press(what, target)
 	elseif what == "startattack" then
 		self:StartAttack()
 		return true
+	elseif what == "attack" then
+		-- The Attack spell: toggles your melee auto attack, like the game.
+		if self.meleeOn then
+			self.meleeOn = false
+			self.raptorQueued = false
+			self:Emit("attack", false)
+		else
+			self:StartAttack()
+		end
+		return true
 	elseif what == "stopattack" then
 		if self.meleeOn then self.meleeOn = false; self:Emit("attack", false) end
 		self.raptorQueued = false
@@ -968,6 +1002,9 @@ function Engine:Ready(what)
 	end
 	if what == "raptor" then
 		return self.dist <= s.meleeRange and ((self.raptorCD <= 0 and not self.raptorQueued) or not self.meleeOn)
+	end
+	if what == "attack" then
+		return not self.meleeOn and self.dist <= s.meleeRange
 	end
 	if not (self.data and self.data.abilities[what]) then return false end
 	if what == "mark" and self.auras.mark and self.auras.mark.left > 10 then return false end
