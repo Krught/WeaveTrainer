@@ -1,0 +1,57 @@
+name: WeaveTrainer
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  new-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Read the addon version from the .toc
+        id: version
+        run: |
+          version=$(grep -m1 '^## Version:' WeaveTrainer.toc | sed 's/^## Version:[[:space:]]*//' | tr -d '\r[:space:]')
+          if [ -z "$version" ]; then
+            echo "No '## Version:' line in WeaveTrainer.toc" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Addon version: $version"
+
+      - name: Create WeaveTrainer folder
+        run: |
+          mkdir WeaveTrainer
+          # Only the addon itself: top-level files, no dotfiles (.gitignore, .github, ...).
+          find . -maxdepth 1 -type f ! -name '.*' ! -name 'pkgmeta.yaml' -exec cp {} WeaveTrainer \;
+          ls -la WeaveTrainer
+
+      - name: Create ZIP file
+        run: |
+          zip -r "WeaveTrainer-${{ steps.version.outputs.version }}.zip" WeaveTrainer
+          rm -rf WeaveTrainer
+
+      - name: Create or update the release for this version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          # Same version pushed again: replace that release so it points at the newest build.
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release delete "$tag" --yes --cleanup-tag
+          fi
+          git push origin ":refs/tags/$tag" 2> /dev/null || true
+          gh release create "$tag" "WeaveTrainer-$VERSION.zip" \
+            --target "$GITHUB_SHA" \
+            --title "Weave Trainer $VERSION" \
+            --notes "Weave Trainer $VERSION for WoW Forever. Unzip into Interface\\AddOns\\ (you get a WeaveTrainer folder), then /reload." \
+            --latest
