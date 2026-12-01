@@ -105,6 +105,7 @@ local TABS = {
 		} },
 		{ key = "swingText", label = "Swing timer text", kind = "dbbool", on = "Shown", off = "Hidden" },
 		{ key = "ghostMarker", label = "Ghost on the position bar", kind = "dbbool", on = "On", off = "Off" },
+		{ key = "recentShow", label = "Last pressed buttons", kind = "dbbool", on = "Shown (above the debuffs)", off = "Hidden" },
 		{ key = "combatAnims", label = "Your character", kind = "dbbool",
 			on = "Combat animations (swing, shoot, ready)", off = "Walking only" },
 	} },

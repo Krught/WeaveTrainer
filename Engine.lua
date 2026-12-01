@@ -121,9 +121,91 @@ function Engine:Emit(ev, ...)
 	if self.onEvent then self.onEvent(ev, ...) end
 end
 
-function Engine:Record(kind, name)
-	local ev = self.rec.events
-	ev[#ev + 1] = { self.t, kind, name }
+-- Events for the replay: { t, kind, a, b, c, d, e } (see Playback.lua for each kind).
+function Engine:Record(kind, a, b, c, d, e)
+	local rec = self.rec
+	if not rec then return end
+	local ev = rec.events
+	ev[#ev + 1] = { self.t, kind, a, b, c, d, e }
+end
+
+-- A snapshot of the state every 0.05 s, in columns of whole numbers (1/100 s,
+-- 1/100 yd) so a recording stays small. Playback.lua reads them back.
+local function q(x) return floor(x * 100 + 0.5) end
+Engine.SAMPLE_COLS = { "t", "d", "rr", "mr", "gcd", "mana", "fl", "mv", "cue", "adv" }
+
+function Engine:Sample()
+	local rec = self.rec
+	local c = rec.c
+	local n = #c.t + 1
+	c.t[n] = q(self.t)
+	c.d[n] = q(self.dist)
+	c.rr[n] = q(self.rr)
+	c.mr[n] = q(self.mr)
+	c.gcd[n] = q(self.gcdLeft)
+	c.mana[n] = floor(self.mana + 0.5)
+	c.fl[n] = (self.meleeOn and 1 or 0) + (self.autoShotOn and 2 or 0) + (self.blocked and 4 or 0)
+		+ (self.windingUp and 8 or 0) + (self.raptorQueued and 16 or 0) + (self.moving and 32 or 0)
+		+ (self.cycleMelee > 0 and 64 or 0)
+	local strafe = self.strafe or 0
+	c.mv[n] = (self.dir + 1) + 3 * (strafe + 1) + 9 * (self.side and 1 or 0) + 18 * floor(self.face * 100 + 0.5)
+	c.cue[n] = (self.running and self:GetCue()) or ""
+	c.adv[n] = (self.running and self:Advice()) or ""
+	rec.nextSample = self.t + 0.05
+	if rec.maxSpan and c.t[n] - c.t[1] > (rec.maxSpan + 60) * 100 then self:TrimRecording() end
+end
+
+-- Events that the replay needs to rebuild the state (cooldowns, buffs, casts...).
+local STATE_KINDS = { cd = true, buff = true, aura = true, lit = true, speed = true, haste = true,
+	raptor = true, cast = true, castend = true, shot = true }
+local function stateKeys(e)
+	local k = e[2]
+	if k == "cd" then return "cd:" .. tostring(e[3]), e[5] and ("cdg:" .. tostring(e[5])) end
+	if k == "buff" or k == "aura" then return k .. ":" .. tostring(e[3]) end
+	if k == "castend" then return "cast" end
+	return k
+end
+Engine.STATE_KINDS = STATE_KINDS
+
+-- Free mode keeps only the last `maxSpan` seconds: older samples go, and the
+-- state events before the cut fold into rec.base (the latest of each).
+function Engine:TrimRecording()
+	local rec = self.rec
+	local c = rec.c
+	local n = #c.t
+	local cut = c.t[n] - rec.maxSpan * 100
+	local k = 1
+	while k < n and c.t[k] < cut do k = k + 1 end
+	for _, name in ipairs(Engine.SAMPLE_COLS) do
+		local old, new = c[name], {}
+		for i = k, n do new[#new + 1] = old[i] end
+		c[name] = new
+	end
+	local cutT = c.t[1] / 100
+	local map = {}
+	for _, e in ipairs(rec.base) do
+		local a, b = stateKeys(e)
+		map[a] = e
+		if b then map[b] = e end
+	end
+	local keep = {}
+	for _, e in ipairs(rec.events) do
+		if e[1] < cutT then
+			if STATE_KINDS[e[2]] then
+				local a, b = stateKeys(e)
+				map[a] = e
+				if b then map[b] = e end
+			end
+		else
+			keep[#keep + 1] = e
+		end
+	end
+	local seen, base = {}, {}
+	for _, e in pairs(map) do
+		if not seen[e] then seen[e] = true; base[#base + 1] = e end
+	end
+	table.sort(base, function(x, y) return x[1] < y[1] end)
+	rec.base, rec.events = base, keep
 end
 
 ------------------------------------------------------------------------
@@ -178,7 +260,10 @@ function Engine:Reset()
 	}
 	self.swapZone, self.swapTo, self.swapAt = nil, nil, nil
 	if s.markAlways then self.auras.mark = { left = math.huge, always = true } end
-	self.rec = { samples = {}, events = {}, nextSample = 0 }
+	local cols = {}
+	for _, name in ipairs(Engine.SAMPLE_COLS) do cols[name] = {} end
+	-- Free mode keeps the last 10 minutes for the replay.
+	self.rec = { version = 2, c = cols, events = {}, base = {}, nextSample = 0, maxSpan = s.duration == 0 and 600 or nil }
 	self:NewCycle()
 	self.summary = nil
 end
@@ -189,6 +274,7 @@ function Engine:NewCycle()
 		mrAtStart = self.mr or 0,   -- swing timer left when the cycle began
 		startDist = self.dist,      -- where you stood when the cycle began
 		bossShift = 0,              -- yards the boss moved you / itself this cycle
+		parts = { reactIn = 0, reactOut = 0, meleeWait = 0, extra = 0, clip = 0 }, -- waste by kind
 	}
 end
 
@@ -196,6 +282,10 @@ function Engine:Start()
 	self:Reset()
 	self.running = true
 	self:BuildEncounter()
+	local rec = self.rec
+	rec.s, rec.seed, rec.timeline = {}, self.seed, self.timeline
+	for k, v in pairs(self.s) do rec.s[k] = v end
+	self:Sample()
 	self:Emit("start")
 end
 
@@ -216,6 +306,7 @@ function Engine:UpdateHaste()
 		end
 	end
 	local oldSpeed = self.shotSpeed
+	if self.rec and self.running and (h ~= self.haste or mh ~= self.meleeHaste) then self:Record("haste", h, mh) end
 	self.haste, self.meleeHaste = h, mh
 	self.shotSpeed = self.s.rangedSpeed / h
 	self.windup = self.s.windup / h
@@ -252,6 +343,7 @@ function Engine:ExposePrey()
 	local s = self.s
 	if s.useMongoose and self.auras.mark and self.rng() * 100 < s.mongooseProc then
 		self.mongooseLit = s.mongooseLitTime
+		self:Record("lit", s.mongooseLitTime)
 	end
 end
 
@@ -304,6 +396,7 @@ function Engine:EncounterTick(h)
 		self.nextEnc = self.nextEnc + 1
 		if e[2] == "warn" then
 			self:Emit("warn", e[3])
+			self:Record("warn", e[3])
 		elseif e[2] == "nomelee" then
 			self.noMeleeUntil, self.noMeleeHit = self.t + e[3], false
 		elseif e[2] == "knockback" then
@@ -367,6 +460,8 @@ function Engine:Waste(kind, secs)
 	if secs <= 0 then return end
 	self.st[kind] = self.st[kind] + secs
 	self.cy.waste = self.cy.waste + secs
+	local p = self.cy.parts
+	if p[kind] then p[kind] = p[kind] + secs end
 end
 
 function Engine:Tick(h)
@@ -451,9 +546,12 @@ function Engine:Tick(h)
 		local c = self.casting
 		if self.moving then
 			self.casting = nil
+			self:Record("castend", c.id, "interrupted")
+			self:Record("error", "Interrupted")
 			self:Emit("error", "Interrupted")
 		elseif self.t >= c.endAt then
 			self.casting = nil
+			self:Record("castend", c.id, "done")
 			self:Finish_Cast(c.id, c.point)
 		end
 	end
@@ -537,12 +635,7 @@ function Engine:Tick(h)
 		self:RotationTick(h)
 	end
 
-	local rec = self.rec
-	-- (Free mode keeps the first hour for the replay.)
-	if self.t >= rec.nextSample and (s.duration > 0 or self.t <= 3600) then
-		rec.samples[#rec.samples + 1] = { self.t, self.dist }
-		rec.nextSample = self.t + 0.05
-	end
+	if self.running and self.t >= self.rec.nextSample - 1e-9 then self:Sample() end
 
 	if s.duration > 0 and self.t >= s.duration then self:Finish() end
 end
@@ -571,6 +664,7 @@ function Engine:CloseCycle()
 		if credit > 0 then
 			st.meleeWait = st.meleeWait - credit
 			cy.waste = cy.waste - credit
+			cy.parts.meleeWait = cy.parts.meleeWait - credit
 			unavoidable = unavoidable - credit
 		end
 		if unavoidable > 0 and cy.inStart then
@@ -578,6 +672,7 @@ function Engine:CloseCycle()
 			local c2 = min(unavoidable, cy.inStart - self.lastShot)
 			st.reactIn = st.reactIn - c2
 			cy.waste = cy.waste - c2
+			cy.parts.reactIn = cy.parts.reactIn - c2
 		end
 		local ideal = 2 * max(0, self:Spot() - s.meleeRange) + cy.bossShift
 		local extraYd = max(0, cy.yards - ideal)
@@ -590,18 +685,37 @@ function Engine:CloseCycle()
 		else
 			st.streak = 0
 		end
+		self:RecordCycle("weave", extraYd)
 		return cy.waste
 	elseif cy.yards > 0.5 + cy.bossShift then
 		local yd = cy.yards - cy.bossShift
 		st.extraYards = st.extraYards + yd
 		self:Waste("extra", yd / s.runSpeed)
 		st.streak = 0
+		self:RecordCycle("wander", yd)
 	elseif not (self:Rotation() and s.rotationStyle == "normal") and not self.noMeleeWas then
 		-- No weave this cycle (waiting for Aimed Shot in the Normal weave is
 		-- part of that plan, and so is staying out for a boss mechanic).
 		st.skipped = st.skipped + 1
 		st.streak = 0
+		self:RecordCycle("skip", 0)
 	end
+end
+
+-- One weave cycle for the replay: { t, "weave", waste, startT, parts }.
+-- parts: kind ("weave"; "wander": walked without swinging; "skip"), the waste
+-- by kind, extra yards, the walk-in delay after the shot, and when you swung
+-- and started walking out (nil if you didn't).
+function Engine:RecordCycle(kind, extraYd)
+	local cy = self.cy
+	local function r(x) return x and floor(x * 1000 + 0.5) / 1000 end
+	local p = cy.parts
+	local parts = {
+		kind = kind, reactIn = r(p.reactIn), reactOut = r(p.reactOut), meleeWait = r(p.meleeWait),
+		extra = r(p.extra), clip = r(p.clip), extraYd = r(extraYd),
+		inDelay = cy.inStart and r(cy.inStart - self.lastShot), swingAt = r(cy.swingAt), outAt = r(cy.outStart),
+	}
+	self:Record("weave", r(cy.waste), r(self.lastShot), parts)
 end
 
 function Engine:FireShot()
@@ -620,7 +734,7 @@ function Engine:FireShot()
 	self.rr = self.shotSpeed + self.rr
 	self.dueAt = firedAt + self.shotSpeed
 	self:ExposePrey()
-	self:Record("shot")
+	self:Record("shot", delay, cycleWaste, st.streak, amt, crit)
 	self:Emit("shot", amt, crit, delay, cycleWaste, st.streak)
 end
 
@@ -651,7 +765,7 @@ function Engine:Swing()
 		self.dueAt = self.t + self.shotSpeed
 	end
 	self:ExposePrey()
-	self:Record(raptor and "raptor" or "swing")
+	self:Record(raptor and "raptor" or "swing", amt, crit)
 	self:Emit("melee", amt, crit, raptor)
 end
 
@@ -663,6 +777,7 @@ function Engine:Error(msg)
 		self.lastError = self.lastError or msg
 		return false
 	end
+	self:Record("error", msg)
 	self:Emit("error", msg)
 	return false
 end
@@ -694,12 +809,14 @@ function Engine:AutoSwap(d)
 	if to == "melee" and not self.meleeOn then
 		self:StartAttack()
 		self.st.autoSwaps = self.st.autoSwaps + 1
+		self:Record("swap", "melee")
 		self:Emit("autoswap", "melee")
 	elseif to == "ranged" and not self.autoShotOn then
 		self.autoShotOn = true
 		if s.needStartAttack and self.meleeOn then self.meleeOn = false; self:Emit("attack", false) end
 		self.st.autoSwaps = self.st.autoSwaps + 1
 		self:Emit("autoshot", true)
+		self:Record("swap", "ranged")
 		self:Emit("autoswap", "ranged")
 	end
 end
@@ -766,6 +883,7 @@ function Engine:Press(what, target)
 		end
 		self.raptorQueued = true
 		self:StartAttack()
+		self:Record("queue")
 		self:Emit("queue")
 		return true
 	elseif what == "startattack" then
@@ -820,6 +938,7 @@ function Engine:Press(what, target)
 	if (a.cast or 0) > 0 then
 		local dur = a.cast / (a.hasted and self.haste or 1)
 		self.casting = { id = what, endAt = self.t + dur, start = self.t, dur = dur, point = point }
+		self:Record("cast", what, dur)
 		self:Emit("cast", what, dur)
 		return true
 	end
@@ -830,6 +949,9 @@ end
 function Engine:StartCooldown(id, a)
 	if (a.cd or 0) > 0 then self.readyAt[id] = self.t + a.cd end
 	if a.cdGroup then self.groupReadyAt[a.cdGroup] = self.t + (a.groupCd or a.cd or 0) end
+	if (a.cd or 0) > 0 or a.cdGroup then
+		self:Record("cd", id, self.readyAt[id], a.cdGroup, a.cdGroup and self.groupReadyAt[a.cdGroup])
+	end
 end
 
 -- The ability goes off (instantly, or when its cast finishes).
@@ -837,7 +959,7 @@ function Engine:Finish_Cast(id, point)
 	local s, st = self.s, self.st
 	local a = self.data.abilities[id]
 	if self:Rotation() and (a.mana or 0) > 0 then
-		if self.mana < a.mana then self:Emit("error", "Not enough mana"); return end
+		if self.mana < a.mana then self:Record("error", "Not enough mana"); self:Emit("error", "Not enough mana"); return end
 		self.mana = self.mana - a.mana
 		self.lastSpend = self.t
 	end
@@ -868,9 +990,11 @@ function Engine:Finish_Cast(id, point)
 	if a.aura then
 		local au = a.aura
 		self.auras[au.key] = { left = au.dur, every = au.tick, next = au.tick, dmg = au.tickDmg }
+		self:Record("aura", au.key, au.dur)
 	end
 	if a.buff then
 		self.buffs[a.buff] = self.data.buffs[a.buff].dur
+		self:Record("buff", a.buff, self.buffs[a.buff])
 		self:UpdateHaste()
 	end
 	if a.restore then
@@ -881,11 +1005,13 @@ function Engine:Finish_Cast(id, point)
 	if id == "kick" then
 		st.kicks = st.kicks + 1
 		self.speedBuff = s.kickSpeedTime
+		self:Record("speed", s.kickSpeedTime)
 	elseif id == "mongoose" then
 		st.mongoose = st.mongoose + 1
 		self.mongooseLit = 0
+		self:Record("lit", 0)
 	end
-	self:Record(a.item and "item" or "spell", id)
+	self:Record(a.item and "item" or "spell", id, amt, crit)
 	self:Emit("ability", id, amt, crit)
 end
 
@@ -1103,6 +1229,7 @@ function Engine:Finish()
 	self.running, self.finished = false, true
 	local s, st = self.s, self.st
 	if self.t > self.dueAt then self:Waste("clip", self.t - self.dueAt) end
+	self:Sample()
 	local el = max(self.t, 0.001)
 	local waste = self:WasteTotal()
 	-- Weaving: wasted time per Auto Shot cycle (~1 s/cycle is what the
@@ -1176,6 +1303,19 @@ function Engine:BotStep()
 		if self:Ready("mongoose") then self:Press("mongoose") end
 	end
 	self.quiet = false
+end
+
+-- Let the perfect player play until drill time `untilT`, in fixed 0.02 s
+-- steps (so it plays the same whatever the frame rate). At most `budget` steps.
+function Engine:BotAdvance(untilT, budget)
+	local n = 0
+	budget = budget or 100000
+	while self.running and self.t + 0.02 <= untilT + 1e-9 and n < budget do
+		self:BotStep()
+		self:Step(0.02)
+		n = n + 1
+	end
+	return n
 end
 
 -- Run a whole perfect drill offline and return its recording.

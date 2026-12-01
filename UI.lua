@@ -350,27 +350,55 @@ function UI:DrillSettings(overrides)
 end
 
 function UI:NewEngine(overrides)
+	if ns.Player.active then ns.Player.Exit(true) end
 	local settings = self:DrillSettings(overrides)
 	local seed = floor((GetTime and GetTime() or 1) * 1000) % 100000 + 1
 	local eng = Engine.New(settings, seed)
 	eng.onEvent = function(ev, ...) UI:OnEngineEvent(ev, ...) end
 	self.eng = eng
 	self.drillSettings, self.seed = settings, seed
-	self.ghost, self.ghostIdx = nil, 1
+	self.ghost, self.ghostEng, self.simGhost = nil, nil, nil
 	self:CancelTargeting()
 	if self.windupTex then self:LayoutBars() end
 	if self.results then self.results:Hide() end
 	if self.frame then self:RefreshButtons() end
 end
 
--- Start the drill, and work out the perfect ghost for it first.
+-- Start the drill, and the perfect ghost on the same drill (same seed): it
+-- plays alongside you, a step behind (UI:StepGhost), for the position bar and the replay.
+-- Training against an imported WoWSims run, that run is the ghost instead.
 function UI:StartDrill()
+	if ns.Player.active then ns.Player.Exit(true) end
 	local eng = self.eng
-	-- The ghost is needed for the replay too, so it's always worked out.
-	local ok, rec = pcall(Engine.RunGhost, self.drillSettings, self.seed)
-	if ok then self.ghost, self.ghostIdx = rec, 1 end
+	local simRec = ns.Sim.GhostRec()
+	local okSim, simPB = false, nil
+	if simRec then okSim, simPB = pcall(ns.Playback.New, simRec) end
+	if okSim and simPB then
+		self.simGhost, self.ghostEng, self.ghost = simPB, nil, simRec
+	else
+		self.simGhost = nil
+		local ok, g = pcall(function()
+			local e = Engine.New(self.drillSettings, self.seed)
+			e:Start()
+			return e
+		end)
+		if ok then self.ghostEng, self.ghost = g, g.rec else self.ghostEng, self.ghost = nil, nil end
+	end
 	eng:Start()
 	ns.Extras.Cue(nil)
+end
+
+-- Keep the ghost up with the drill (fixed 0.02 s steps, so it plays the same at any frame rate).
+function UI:StepGhost()
+	local sg = self.simGhost
+	if sg then
+		if not pcall(sg.Seek, sg, self.eng.t) then self.simGhost = nil end
+		return
+	end
+	local g = self.ghostEng
+	if not g or not g.running then return end
+	local ok = pcall(g.BotAdvance, g, self.eng.t, 2000)
+	if not ok then self.ghostEng = nil end
 end
 
 function UI:BuildKeymap()
@@ -1136,7 +1164,11 @@ function UI:CreateHud(f)
 	-- Free-mode averages (or the wasted-time line if asked for) sit in the
 	-- view's bottom-left corner, only while a drill runs.
 	self.stats = text(self.fx, "GameFontHighlightSmall")
-	self.stats:SetPoint("BOTTOMLEFT", self.view, "BOTTOMLEFT", 8, 6)
+	self:CreateAuras()
+	-- The buttons pressed last, a fading row above the target's debuffs (Recent.lua).
+	local recent = ns.Recent.Create(self, self.fx)
+	recent:SetPoint("BOTTOMLEFT", self.view, "BOTTOMLEFT", 8, 48)
+	self.stats:SetPoint("BOTTOMLEFT", self.view, "BOTTOMLEFT", 8, 48 + ns.Recent.HEIGHT + 6) -- above that row
 	self.stats:SetJustifyH("LEFT")
 	self.stats:SetSpacing(2)
 	self.stats:SetWidth(VIEW_W - 170)
@@ -1146,16 +1178,25 @@ function UI:CreateHud(f)
 	self.help:SetWidth(FRAME_W - 24)
 	self.help:SetJustifyH("LEFT")
 
-	-- Two rows of buttons.
-	local w1, w2 = 86, 66
-	self.startBtn = button(f, "Start", 70, function() UI:StartOrPause() end)
+	-- Two rows of buttons (playback controls take their place, Player.lua).
+	local w1, w2 = 76, 66
+	self.startBtn = button(f, "Start", 64, function() UI:StartOrPause() end)
 	self.startBtn:SetPoint("BOTTOMLEFT", 12, 38)
-	self.endBtn = button(f, "End", 46, function() UI:EndDrill() end)
+	self.endBtn = button(f, "End", 44, function() UI:EndDrill() end)
 	self.endBtn:SetPoint("LEFT", self.startBtn, "RIGHT", 4, 0)
-	self.restartBtn = button(f, "Restart", 62, function() UI:RestartDrill() end)
+	self.restartBtn = button(f, "Restart", 60, function() UI:RestartDrill() end)
 	self.restartBtn:SetPoint("LEFT", self.endBtn, "RIGHT", 4, 0)
+	self.watchBtn = button(f, "Watch", 56, function() ns.Player.StartBot() end)
+	self.watchBtn:SetPoint("LEFT", self.restartBtn, "RIGHT", 4, 0)
+	self.watchBtn:SetScript("OnEnter", function(b)
+		GameTooltip:SetOwner(b, "ANCHOR_TOP")
+		GameTooltip:SetText("Watch the bot")
+		GameTooltip:AddLine("The perfect player plays this drill (your mode, encounter, target and length), looping until you stop it, with what it does and why. The first time it stops at every step.", 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	self.watchBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 	self.durBtn = button(f, "", w1, function() UI:Cycle("duration", UI.DURATIONS) end)
-	self.durBtn:SetPoint("LEFT", self.restartBtn, "RIGHT", 6, 0)
+	self.durBtn:SetPoint("LEFT", self.watchBtn, "RIGHT", 6, 0)
 	self.modeBtn = button(f, "", w1, function() UI:Cycle("mode", MODES) end)
 	self.modeBtn:SetPoint("LEFT", self.durBtn, "RIGHT", 6, 0)
 	self.encBtn = button(f, "", w1, function() UI:Cycle("encounter", ENCOUNTERS) end)
@@ -1169,15 +1210,16 @@ function UI:CreateHud(f)
 		{ "Bars", function() ns.Bars.Open() end },
 		{ "Settings", function() ns.Settings.Open() end },
 		{ "Challenges", function() ns.Challenges.Open() end },
-		{ "Tutorial", function() ns.Tutorial.Start() end },
-		{ "History", function() ns.History.Open() end },
-		{ "Replay", function() ns.Replay.Open() end },
+		{ "WoWSims", function() ns.Sim.Open() end },
+		{ "Replay", function() ns.Replay.Open() end }, -- History is inside it
 	}
 	local prev
+	self.rowButtons = { self.startBtn, self.endBtn, self.restartBtn, self.watchBtn, self.durBtn, self.modeBtn, self.encBtn, self.coachBtn }
 	for i, b in ipairs(row2) do
 		local btn = button(f, b[1], w2, b[2])
 		if i == 1 then btn:SetPoint("BOTTOMLEFT", 12, 12) else btn:SetPoint("LEFT", prev, "RIGHT", 4, 0) end
 		prev = btn
+		self.rowButtons[#self.rowButtons + 1] = btn
 	end
 
 	self:LayoutBars()
@@ -1426,6 +1468,118 @@ function UI:LayoutBars()
 end
 
 ------------------------------------------------------------------------
+-- debuffs on the target (bottom left of the view)
+
+local TARGET_AURAS = { "mark", "serpent", "immolation" } -- aura keys; the ability with the same id gives the icon
+local AURA_SIZE = 26
+
+function UI:CreateAuras()
+	local row = CreateFrame("Frame", nil, self.fx)
+	self.auraRow = row
+	row:SetSize(3 * (AURA_SIZE + 4), AURA_SIZE + 14)
+	row:SetPoint("BOTTOMLEFT", self.view, "BOTTOMLEFT", 8, 4)
+	row.label = text(row, "GameFontDisableSmall")
+	row.label:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, AURA_SIZE + 2)
+	row.label:SetText("On the target")
+	row.icons = {}
+	for i, key in ipairs(TARGET_AURAS) do
+		local b = CreateFrame("Frame", nil, row)
+		b.key = key
+		b:SetSize(AURA_SIZE, AURA_SIZE)
+		b.icon = b:CreateTexture(nil, "ARTWORK")
+		b.icon:SetAllPoints()
+		local a = ns.Data.abilities[key]
+		b.icon:SetTexture(a and a.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+		-- Dark sweep: the part of the debuff that has run out.
+		b.sweep = tex(b, "ARTWORK", 2, 0, 0, 0, 0.6)
+		b.sweep:SetPoint("TOPLEFT"); b.sweep:SetPoint("TOPRIGHT")
+		b.edge = {}
+		for j, e in ipairs({ { "TOPLEFT", "TOPRIGHT", "h" }, { "BOTTOMLEFT", "BOTTOMRIGHT", "h" },
+			{ "TOPLEFT", "BOTTOMLEFT", "w" }, { "TOPRIGHT", "BOTTOMRIGHT", "w" } }) do
+			local l = tex(b, "OVERLAY", 3, 1, 0.2, 0.2, 1)
+			l:SetPoint(e[1]); l:SetPoint(e[2])
+			if e[3] == "h" then l:SetHeight(1) else l:SetWidth(1) end
+			b.edge[j] = l
+		end
+		b.time = text(b, "GameFontHighlight", 11, "OUTLINE")
+		b.time:SetPoint("CENTER", 0, 0)
+		b:EnableMouse(true)
+		b:SetScript("OnEnter", function(self)
+			local ab = ns.Data.abilities[self.key]
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText(ab and ab.name or self.key)
+			GameTooltip:AddLine(self.tipText or "", 1, 1, 1, true)
+			GameTooltip:Show()
+		end)
+		b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		b:Hide()
+		row.icons[i] = b
+	end
+end
+
+local function auraTime(left)
+	if left >= 60 then return ("%dm"):format(math.ceil(left / 60)) end
+	if left >= 10 then return tostring(floor(left)) end
+	return ("%.1f"):format(left)
+end
+
+-- Hunter's Mark (and Serpent Sting / Immolation Trap when they're up), with
+-- the time left. Mark goes red in its last 10 s (refresh it) and shows greyed
+-- out when it's missing.
+function UI:UpdateAuras()
+	local row = self.auraRow
+	if not row then return end
+	local eng = self.eng
+	if not eng.running then row:Hide(); return end
+	row:Show()
+	local s, x, n = eng.s, 0, 0
+	local pulse = 0.55 + 0.45 * sin(GetTime() * 8)
+	for _, b in ipairs(row.icons) do
+		local key = b.key
+		local au = eng.auras[key]
+		local a = ns.Data.abilities[key]
+		local total = (a and a.aura and a.aura.dur) or 1
+		local missingMark = key == "mark" and not au and not s.markAlways
+		if au or missingMark then
+			n = n + 1
+			b:ClearAllPoints()
+			b:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", x, 0)
+			x = x + AURA_SIZE + 4
+			b:Show()
+			local low = false
+			if missingMark then
+				b.icon:SetDesaturated(true)
+				b.sweep:Hide()
+				b.time:SetText("none")
+				b.time:SetTextColor(1, 0.3, 0.3)
+				low = true
+				b.tipText = "Not on the target: Expose Prey can't proc, so Mongoose Bite won't light. Press Hunter's Mark (" .. keyLabel("mark") .. ")."
+			elseif au.always then
+				b.icon:SetDesaturated(false)
+				b.sweep:Hide()
+				b.time:SetText("")
+				b.tipText = "Kept up for you (Settings > Drill > Hunter's Mark on the boss)."
+			else
+				local left = max(0, au.left)
+				b.icon:SetDesaturated(false)
+				b.sweep:SetHeight(max(0.01, AURA_SIZE * min(1, 1 - left / total)))
+				b.sweep:SetShown(left < total)
+				b.time:SetText(auraTime(left))
+				low = (key == "mark" and left <= 10) or (key ~= "mark" and left <= 3)
+				if low then b.time:SetTextColor(1, 0.3, 0.3) else b.time:SetTextColor(1, 1, 1) end
+				b.tipText = ("%.1f s left of %d s."):format(left, total) .. (key == "mark" and " Refresh it in its last 10 s." or "")
+			end
+			for _, l in ipairs(b.edge) do
+				if low then l:SetColorTexture(1, 0.2, 0.2, pulse) else l:SetColorTexture(0, 0, 0, 0.8) end
+			end
+		else
+			b:Hide()
+		end
+	end
+	row.label:SetShown(n > 0)
+end
+
+------------------------------------------------------------------------
 -- results overlay
 
 function UI:CreateResults()
@@ -1448,8 +1602,27 @@ function UI:CreateResults()
 	r.tip:SetPoint("BOTTOMLEFT", 22, 10)
 	r.tip:SetWidth(VIEW_W - 150)
 	r.tip:SetJustifyH("LEFT")
-	local replay = button(r, "Replay", 90, function() ns.Replay.Open() end)
+	local replay = button(r, "Replay", 90, function() UI:ReplayLast() end)
 	replay:SetPoint("BOTTOMRIGHT", -12, 10)
+	-- Your worst weaves, to watch in the replay.
+	r.watch = {}
+	for i = 1, 3 do
+		local b = button(r, "", 150, nil)
+		b:SetSize(150, 18)
+		b:SetPoint("BOTTOMRIGHT", replay, "TOPRIGHT", 0, 4 + (i - 1) * 21)
+		b:SetScript("OnEnter", function(self)
+			if not self.info then return end
+			GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+			GameTooltip:SetText("Watch this weave")
+			GameTooltip:AddLine(self.info, 1, 1, 1, true)
+			GameTooltip:Show()
+		end)
+		b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		b:Hide()
+		r.watch[i] = b
+	end
+	r.watchHead = text(r, "GameFontNormalSmall")
+	r.watchHead:SetPoint("BOTTOMRIGHT", replay, "TOPRIGHT", 0, 70)
 	r:Hide()
 end
 
@@ -1514,6 +1687,7 @@ function UI:ShowResults(sm)
 	end
 	r.title:SetText(("Score %d    wasted %.2fs%s"):format(sm.score, sm.waste,
 		isBest and "   |cff40ff40new best!|r" or (best and ("   |cff999999best %d|r"):format(best.score) or "")))
+	self.challengeName = self.challenge and self.challenge.name
 	r.challenge:SetText(ns.Challenges.Finish(sm) or "")
 	local lines = {
 		("Weaves %d (|cff40ff40%d clean|r, best streak %d)  skipped %d   %.2fs wasted per weave   trip %.2fs (ideal %.2fs)"):format(
@@ -1531,13 +1705,79 @@ function UI:ShowResults(sm)
 	end
 	if (sm.mechHits or 0) > 0 then lines[#lines + 1] = ("|cffff6040Mechanic hits: %d|r"):format(sm.mechHits) end
 	lines[#lines + 1] = self:ToggleLine(sm)
+	local okSim, simLine = pcall(ns.Sim.ResultLine, self.eng.rec)
+	if okSim and simLine then lines[#lines + 1] = simLine end
 	r.body:SetText(table.concat(lines, "\n"))
 	r.tip:SetText(tipFor(sm, self.eng:Spot()) .. "\n|cff999999" .. keyLabel("start") .. " to go again|r")
 	r:Show()
-	self.lastRec, self.lastGhost = self.eng.rec, self.ghost
+	-- The ghost finishes where you did.
+	local g = self.ghostEng
+	if g and g.running then
+		pcall(g.BotAdvance, g, self.eng.t, 100000)
+		if g.running then g:Finish() end
+	end
+	self.lastRec, self.lastGhost = self.eng.rec, (self.simGhost and self.simGhost.rec) or (g and g.rec)
+	self.lastLabel = self:ReplayLabel(self.eng.s, sm)
 	if not ns.Tutorial.active then
 		ns.Extras.Record(sm, self.eng.s.mode, self.eng.s.duration, self.eng.s.encounter)
+		self:SaveReplay(self.eng.rec, sm, isBest)
 	end
+	self:ShowWorstWeaves(self.eng.rec)
+end
+
+-- "Weaving 60s Boss · 92 A" for the replay's info line and the replay list.
+function UI:ReplayLabel(s, sm)
+	local dur = (s.duration or 0) > 0 and (s.duration .. "s") or "Free"
+	local mode = s.mode == "rotation" and ((s.rotationStyle == "normal" and "Normal" or "Max") .. " weave") or "Weaving"
+	return ("%s %s %s · %s %s"):format(mode, dur, ENC_LABEL[s.encounter] or s.encounter or "", sm and sm.score or "?", sm and sm.grade or "")
+end
+
+-- Keep this run (and your best per mode) for replays after a /reload.
+function UI:SaveReplay(rec, sm, isBest)
+	local ok, packed = pcall(ns.Playback.Pack, rec, {
+		date = date and date("%Y-%m-%d %H:%M") or "", label = self:ReplayLabel(rec.s, sm),
+		mode = rec.s.mode, score = sm.score, grade = sm.grade, challenge = self.challengeName,
+	})
+	if not ok then return end
+	local R = ns.db.replays
+	R.last = packed
+	self.lastSaved = packed
+	if not self.challengeName then
+		local b = R.best[rec.s.mode]
+		if not b or not b.meta or (b.meta.score or 0) < sm.score then R.best[rec.s.mode] = packed end
+	end
+end
+
+-- The three weaves that wasted the most, as buttons that open the replay there.
+function UI:ShowWorstWeaves(rec)
+	local r = self.results
+	local list = {}
+	local tol = rec.s and rec.s.weaveTolerance or 0.15
+	for _, e in ipairs(rec.events or {}) do
+		if e[2] == "weave" and ((e[3] or 0) > tol or (e[5] and e[5].kind ~= "weave")) then list[#list + 1] = e end
+	end
+	table.sort(list, function(a, b) return (a[3] or 0) > (b[3] or 0) end)
+	for i = 1, 3 do
+		local b, e = r.watch[i], list[i]
+		if e then
+			local at = e[4] or (e[1] - 2)
+			local p = e[5] or {}
+			b:SetText(("%d:%02d  %s"):format(floor(at / 60), floor(at % 60),
+				p.kind == "skip" and "skipped" or ("%.2fs wasted"):format(e[3] or 0)))
+			b.info = p.kind == "skip" and "No swing between two Auto Shots." or ns.Narrate.PartsText(p)
+			b:SetScript("OnClick", function() UI:ReplayLast(at - 1) end)
+			b:Show()
+		else
+			b:Hide()
+		end
+	end
+	r.watchHead:SetText(list[1] and "Your worst weaves:" or "")
+end
+
+-- Replay the drill you just finished (from `seek` seconds).
+function UI:ReplayLast(seek)
+	if not self.lastRec then ns.Replay.Open(); return end
+	ns.Player.StartReplay(self.lastRec, self.lastGhost, { seek = seek, label = self.lastLabel })
 end
 
 ------------------------------------------------------------------------
@@ -1570,6 +1810,7 @@ function UI:OnEngineEvent(ev, a, b, c, d, e)
 		if ab.range == "melee" then self:PlayModel("attack", 0.9)
 		elseif ab.range == "ranged" then self:PlayModel("fire", 0.45)
 		elseif ab.ground or ab.range == "thrown" or a == "sapper" then self:PlayModel("castSpell", 0.6) end
+		if (ab.cast or 0) <= 0 then ns.Recent.Press(a, eng.t) end -- casts show when they start
 		if ab.restore then
 			self:Float("+" .. b .. " mana", false, 0.4, 0.6, 1)
 		elseif b then
@@ -1583,7 +1824,11 @@ function UI:OnEngineEvent(ev, a, b, c, d, e)
 	elseif ev == "miss" then
 		self:Boom(a, b)
 		self:Feedback(("%s missed the boss (landed %.1f yd from it)"):format(abilityName(a), b), 1, 0.4, 0.2)
+	elseif ev == "queue" then
+		ns.Recent.Press("raptor", eng.t)
 	elseif ev == "cast" then
+		self.lastCast = a
+		ns.Recent.Press(a, eng.t)
 		self.castBar.label:SetText(abilityName(a))
 		self.castBar.queue:SetWidth(220 * min(1, eng.s.queueWindow / max(0.01, b or 1)))
 		self.castBar.flash = 0
@@ -1597,6 +1842,7 @@ function UI:OnEngineEvent(ev, a, b, c, d, e)
 		self.err:SetText(a)
 		self.err.t = 0
 	elseif ev == "error" then
+		if a == "Interrupted" and self.lastCast then ns.Recent.Interrupted(self.lastCast) end
 		if a == "Interrupted" and self.castBar:IsShown() then
 			self.castBar:SetStatusBarColor(1, 0.2, 0.2)
 			self.castBar.right:SetText("Interrupted")
@@ -1668,6 +1914,7 @@ function UI:OnKey(key, down)
 		elseif KB.panel and KB.panel:IsShown() then KB.Close()
 		elseif ns.Settings.panel and ns.Settings.panel:IsShown() then ns.Settings.Close()
 		elseif ns.Overlay.AnyShown() then ns.Overlay.Close(ns.Overlay.AnyShown())
+		elseif ns.Player.active then ns.Player.Exit()
 		else f:Hide() end
 		return
 	end
@@ -1677,6 +1924,17 @@ function UI:OnKey(key, down)
 	if not action and full ~= key then
 		local a = self.keymap[key]
 		if a and KB.HELD[a] then action = a end
+	end
+	-- Playing back: Start plays / pauses, Restart goes back to the start, End stops.
+	if ns.Player.active then
+		local P = ns.Player
+		if action == "start" then P.TogglePlay()
+		elseif action == "restart" then P.Restart()
+		elseif action == "enddrill" then P.Exit()
+		elseif action == "camera" or action == "sideswap" then self:DoAction(action)
+		else setProp(f, true); return end
+		setProp(f, false)
+		return
 	end
 	local live = eng.running and not eng.paused
 	local always = action == "start" or action == "restart" or action == "camera" or action == "sideswap" or (action == "enddrill" and eng.running)
@@ -1693,6 +1951,10 @@ function UI:OnWheel(delta)
 	local key = delta > 0 and "MOUSEWHEELUP" or "MOUSEWHEELDOWN"
 	if KB.capturing then KB.Capture(key); return end
 	local action = self.keymap[KB.KeyString(key)]
+	if ns.Player.active then
+		if action == "start" then ns.Player.TogglePlay() elseif action == "camera" then self:SetView() end
+		return
+	end
 	if action and not KB.HELD[action] then
 		if action == "start" or action == "restart" or action == "camera" or (action == "enddrill" and self.eng.running)
 			or (self.eng.running and not self.eng.paused) then self:DoAction(action) end
@@ -1768,6 +2030,7 @@ end
 
 -- End the drill now and show the report for the time played.
 function UI:EndDrill()
+	if ns.Player.active then ns.Player.Exit(); return end
 	local eng = self.eng
 	if not eng or not eng.running or self:PanelOpen() then return end
 	ns.Tutorial.Stop()
@@ -1782,6 +2045,7 @@ end
 function UI:RestartDrill()
 	if InCombatLockdown() then ns.msg("can't start in combat."); return end
 	if self:PanelOpen() then return end
+	if ns.Player.active then ns.Player.Restart(); return end
 	if self.targeting then self:CancelTargeting() end
 	if ns.Tutorial.active then ns.Tutorial.Start(); return end
 	local c = self.challenge
@@ -1799,6 +2063,7 @@ function UI:StartOrPause()
 		return
 	end
 	if self:PanelOpen() then return end
+	if ns.Player.active then ns.Player.TogglePlay(); return end
 	if eng.running then
 		eng:SetPaused(not eng.paused)
 	else
@@ -1811,6 +2076,7 @@ function UI:StartOrPause()
 end
 
 function UI:Cycle(key, list)
+	if ns.Player.active then ns.Player.Exit(true); self:NewEngine() end
 	local cur = ns.db.settings[key]
 	if cur == nil then cur = Engine.DEFAULTS[key] end
 	local nxt = list[1]
@@ -1834,7 +2100,7 @@ function UI:RefreshButtons()
 	self.startBtn:SetText(eng.running and (eng.paused and "Resume" or "Pause") or "Start")
 	if eng.running then self.endBtn:Enable() else self.endBtn:Disable() end
 	self.durBtn:SetText(s.duration > 0 and ("Drill: %ds"):format(s.duration) or "Drill: Free")
-	self.modeBtn:SetText("Mode: " .. MODE_LABEL[s.mode])
+	self.modeBtn:SetText(MODE_LABEL[s.mode])
 	self.encBtn:SetText(ENC_LABEL[s.encounter] or s.encounter)
 	self.coachBtn:SetText("Coach: " .. (ns.db.coach and "On" or "|cff999999Off|r"))
 	local rot = s.mode == "rotation"
@@ -1852,6 +2118,11 @@ function UI:RefreshButtons()
 	end
 	parts[#parts + 1] = "Esc close   (hover an icon for its key)"
 	self.help:SetText(table.concat(parts, "   "))
+	-- Playing back: the playback controls stand where these buttons are.
+	local playing = ns.Player.active ~= nil
+	for _, b in ipairs(self.rowButtons or {}) do b:SetShown(not playing) end
+	self.help:SetShown(not playing)
+	ns.Player.RefreshControls()
 end
 
 function UI:OnShow()
@@ -1887,6 +2158,7 @@ end
 function UI:OnCombat(inCombat)
 	if not self.frame then return end
 	if inCombat then
+		ns.Player.SetPlaying(false)
 		for k in pairs(self.eng.input) do self.eng.input[k] = false end
 		self.eng:SetPaused(true)
 		self.frame:EnableKeyboard(false)
@@ -2237,16 +2509,29 @@ function UI:UpdateRange(dt)
 	self.lightText:SetText(ns.db.distText ~= false and txt or "")
 end
 
--- Where the ghost was at drill time t.
-function UI:GhostDist(t)
-	local g = self.ghost
-	if not g then return nil end
-	local smp = g.samples
-	local i = self.ghostIdx or 1
-	while smp[i + 1] and smp[i + 1][1] <= t do i = i + 1 end
-	self.ghostIdx = i
-	if smp[#smp] and t > smp[#smp][1] + 0.1 then return nil end -- free mode: past the ghost's 10 minutes
-	return smp[i] and smp[i][2]
+-- Where the ghost is now (it plays alongside the drill).
+function UI:GhostDist()
+	if self.simGhost then return self.simGhost.dist end
+	local g = self.ghostEng
+	return g and g.dist
+end
+
+-- A second model on the lane (the ghost in a replay), at `dist` yards, a little
+-- to your right. Returns false when it's behind the camera.
+function UI:PlaceExtraModel(m, dist, face)
+	local x = PLAYER_X + 0.9
+	if toCam(x, dist) < 1 then return false end
+	local px, gy, sc = projectW(x, dist, 0)
+	local k = sc / 100
+	m:ClearAllPoints()
+	m:SetSize(max(20, floor(190 * k + 0.5)), max(24, floor(240 * k + 0.5)))
+	m:SetPoint("BOTTOM", self.view, "BOTTOMLEFT", px, gy - 43 * k)
+	local facing = (math.pi * (1 - (face or 0)) + math.rad(CAM.angle or 0)) % (2 * math.pi)
+	if facing ~= m.facing and m.SetFacing then
+		m.facing = facing
+		m:SetFacing(facing)
+	end
+	return true
 end
 
 ------------------------------------------------------------------------
@@ -2254,8 +2539,14 @@ end
 
 function UI:OnUpdate(dt)
 	self.lastDt = dt
+	local playback = ns.Player.active
+	if playback then
+		ns.Player.Update(dt) -- moves the playback (self.eng is its stand-in engine)
+	else
+		self.eng:Step(dt)
+		self:StepGhost()
+	end
 	local eng = self.eng
-	eng:Step(dt)
 	local s = eng.s
 
 	self:DrawScene()
@@ -2276,8 +2567,8 @@ function UI:OnUpdate(dt)
 		self.cue:SetTextColor(0.8, 0.8, 0.8)
 		self.cueSub:SetText(keyLabel("start") .. " to resume")
 	else
-		local cue = ns.db.coach and eng:GetCue()
-		ns.Extras.Cue(cue)
+		local cue = (ns.db.coach or playback) and eng:GetCue()
+		if not playback or ns.Player.IsPlaying() then ns.Extras.Cue(cue) end
 		local c = cue and CUES[cue]
 		if c then
 			local k = c[5] and keyLabel(c[5])
@@ -2288,7 +2579,7 @@ function UI:OnUpdate(dt)
 		end
 		local sub = {}
 		if tut then sub[#sub + 1] = tut end
-		if ns.db.coach then
+		if ns.db.coach or playback then
 			local adv = eng:Advice()
 			if adv then
 				sub[#sub + 1] = ("|cffffd100Next: %s (%s)|r"):format(abilityName(adv), keyLabel(adv))
@@ -2297,6 +2588,10 @@ function UI:OnUpdate(dt)
 				if eng:Ready("mongoose") then sub[#sub + 1] = "|cffffd100Mongoose Bite (" .. keyLabel("mongoose") .. ")|r" end
 			end
 		end
+		-- Training against a WoWSims run: what it pressed at this point of the fight.
+		local sg = not playback and self.simGhost
+		local sa = sg and sg:Advice()
+		if sa then sub[#sub + 1] = ("|cff88ccffSim: %s|r"):format(abilityName(sa)) end
 		self.cueSub:SetText(table.concat(sub, "    "))
 	end
 
@@ -2322,6 +2617,7 @@ function UI:OnUpdate(dt)
 	if eng.casting then
 		local c = eng.casting
 		cb:SetValue(min(1, (eng.t - c.start) / c.dur))
+		cb.label:SetText(abilityName(c.id))
 		cb.right:SetText(("%.1fs"):format(max(0, c.endAt - eng.t)))
 		cb:Show()
 	elseif cb.flash > 0 then
@@ -2410,21 +2706,29 @@ function UI:OnUpdate(dt)
 	end
 
 	self:UpdateRange(dt)
+	self:UpdateAuras()
+	ns.Recent.Update(eng, dt)
 
 	-- Position bar.
 	local pb = self.posBar
 	local span = pb.span or 20
 	pb.you:ClearAllPoints()
 	pb.you:SetPoint("CENTER", pb, "LEFT", BAR_W * min(eng.dist, span) / span, 0)
-	local gd = ns.db.ghostMarker and eng.running and self:GhostDist(eng.t)
+	local gd
+	if playback then
+		local other = ns.Player.Other()
+		gd = other and other.dist
+	else
+		gd = ns.db.ghostMarker and eng.running and self:GhostDist()
+	end
 	if gd then
 		pb.ghost:ClearAllPoints()
 		pb.ghost:SetPoint("CENTER", pb, "LEFT", BAR_W * min(gd, span) / span, 0)
 		pb.ghost:Show()
-		pb.label:SetText("|cffffffffyou|r |cffaaaaaaghost|r")
+		pb.label:SetText(playback and ns.Player.PosLabel() or (self.simGhost and "|cffffffffyou|r |cffaaaaaasim|r" or "|cffffffffyou|r |cffaaaaaaghost|r"))
 	else
 		pb.ghost:Hide()
-		pb.label:SetText("|cffffffffyou|r")
+		pb.label:SetText(playback and ns.Player.PosLabel() or "|cffffffffyou|r")
 	end
 
 	-- Timeline.
@@ -2448,11 +2752,11 @@ function UI:OnUpdate(dt)
 
 	-- Ability grid.
 	local pulse = 0.5 + 0.5 * sin(GetTime() * 10)
-	local adv = ns.db.coach and eng:Advice()
+	local adv = (ns.db.coach or playback) and eng:Advice()
 	for _, b in ipairs(ns.Bars.AllSlots()) do self:UpdateSlot(b, adv, pulse) end
 
 	-- Live wasted time: only in the end report unless asked for (Settings > Display).
-	if not eng.running then self.stats:SetText(""); return end
+	if not eng.running or playback then self.stats:SetText(""); return end
 	if not ns.db.liveWaste then
 		self.stats:SetText(s.duration == 0 and self:FreeLine() or "")
 		return

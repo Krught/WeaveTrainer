@@ -42,6 +42,15 @@ local DB_DEFAULTS = {
 	guild = {},
 	challenges = {},
 	bestStreak = 0,
+	replays = false,      -- { last = packed recording, best = { weave = ..., rotation = ... } } (Playback.Pack)
+	botTourSeen = false,  -- the bot's step-by-step tour has been shown once
+	ghostModel = true,    -- replay: see-through model of the other run
+	simImport = false,    -- { packed = recording, info = summary } of an imported WoWSims log (SimImport.lua)
+	simGhost = false,     -- train against the imported sim instead of the perfect bot
+	simLoop = true,       -- the WoWSims run loops when you watch it
+	recentShow = true,    -- the fading row of the buttons you pressed last (Recent.lua)
+	playFeed = true,      -- playback: steps and "What just happened" in the view
+	playSpeed = 1,
 }
 
 local function msg(text)
@@ -100,6 +109,8 @@ ev:SetScript("OnEvent", function(_, event, arg1)
 			end
 		end
 		ns.db = db
+		if type(db.replays) ~= "table" then db.replays = {} end
+		if type(db.replays.best) ~= "table" then db.replays.best = {} end
 		-- The old "melee macro / Auto Shot keys: automatic" rule is now a weapon-toggling choice.
 		if db.settings.needStartAttack == false and db.settings.weaponToggle == nil then
 			db.settings.weaponToggle = "always"
@@ -157,6 +168,8 @@ local HELP = {
 	"/weave keys - open the keybind panel",
 	"/weave macros - open the macro editor",
 	"/weave tutorial | challenges | history | replay | settings",
+	"/weave watch - watch the perfect player (bot) play your current drill",
+	"/weave import - paste a WoWSims log to watch it and train against it (or the WoWSims button)",
 	"/weave char - copy your equipped gear into the custom values (Settings > Rules)",
 	"/weave view [0|90|180|270|custom] - camera: behind you, left side, boss side, right side, custom orbit (or V)",
 	"/weave findkeys [all] - find your WoW keybinds for every ability (all: replace keys you set too)",
@@ -213,6 +226,15 @@ SlashCmdList.WEAVETRAINER = function(input)
 		elseif cmd == "history" then ns.History.Open()
 		elseif cmd == "replay" then ns.Replay.Open()
 		else ns.Settings.Open() end
+
+	elseif cmd == "import" or cmd == "sim" then
+		ns.UI:Create()
+		ns.UI.frame:Show()
+		ns.Sim.Open()
+
+	elseif cmd == "watch" or cmd == "bot" then
+		ns.UI:Create()
+		ns.Player.StartBot()
 
 	elseif cmd == "findkeys" then
 		ns.UI:Create()

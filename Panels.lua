@@ -267,167 +267,379 @@ function Challenges.Finish(sm)
 end
 
 ------------------------------------------------------------------------
--- Replay: distance over time, with shots / swings / spells, and the
--- perfect ghost run on the same settings for comparison.
+-- Replay: pick a recording to play back in the window (Player.lua): the
+-- drill you just finished, and the last run and your best per mode, kept
+-- across sessions.
 
 local Replay = {}
 ns.Replay = Replay
-local PAGE = 15       -- seconds per page
-local CW, CH = 540, 150
-local page, showGhost = 1, true
 
+-- What there is to watch: { title, label, rec | packed, ghost }. The drill
+-- you just finished is also the saved "last run": one entry, with its ghost.
+local function choices()
+	local UI, R = ns.UI, ns.db.replays or {}
+	local list = {}
+	if UI.lastRec then
+		list[1] = { title = "The drill you just finished", label = UI.lastLabel, rec = UI.lastRec, ghost = UI.lastGhost, packed = UI.lastSaved }
+	end
+	local function add(packed, title, note)
+		if not packed then return end
+		for _, c in ipairs(list) do
+			if c.packed == packed then c.title = c.title .. " " .. note; return end
+		end
+		list[#list + 1] = { title = title, packed = packed }
+	end
+	add(R.last, "Your last run", "")
+	add(R.best and R.best.weave, "Your best weaving run", "(your best weaving)")
+	add(R.best and R.best.rotation, "Your best rotation run", "(your best rotation)")
+	if ns.Sim.Rec() then
+		list[#list + 1] = { title = "WoWSims run (imported)", packed = ns.db.simImport.packed, sim = true }
+	end
+	return list
+end
+
+local function play(c)
+	if c.sim then Overlay.Close(Replay); ns.Sim.Watch(); return end
+	local rec, label = c.rec, c.label
+	if not rec and c.packed then
+		rec = ns.Playback.Unpack(c.packed)
+		label = c.packed.meta and c.packed.meta.label
+		if not rec then ns.msg("that replay can't be read (saved by an older version)."); return end
+	end
+	Overlay.Close(Replay)
+	ns.Player.StartReplay(rec, ns.Sim.ReplayGhost(c.ghost), { label = label })
+end
+
+-- Always the list: it has History too.
 function Replay.Open()
-	local UI = ns.UI
-	if not UI.lastRec then ns.msg("finish a drill first.") return end
-	page = 1
 	Overlay.Open(Replay)
 end
 
 function Replay.Create()
-	local UI = ns.UI
 	local p = Overlay.New(Replay, "Replay")
-	local prev = UI.button(p, "<", 26, function() page = max(1, page - 1); Replay.Refresh() end)
-	prev:SetSize(26, 20); prev:SetPoint("LEFT", p.title, "RIGHT", 14, 0)
-	Replay.pageText = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	Replay.pageText:SetPoint("LEFT", prev, "RIGHT", 6, 0)
-	Replay.pageText:SetWidth(90)
-	local nxt = UI.button(p, ">", 26, function() page = page + 1; Replay.Refresh() end)
-	nxt:SetSize(26, 20); nxt:SetPoint("LEFT", Replay.pageText, "RIGHT", 6, 0)
-	local ghost = UI.button(p, "", 100, function() showGhost = not showGhost; Replay.Refresh() end)
-	ghost:SetSize(100, 20); ghost:SetPoint("LEFT", nxt, "RIGHT", 10, 0)
-	Replay.ghostBtn = ghost
-
-	local c = CreateFrame("Frame", nil, p)
-	Replay.chart = c
-	c:SetSize(CW, CH)
-	c:SetPoint("TOPLEFT", 22, -40)
-	local cbg = c:CreateTexture(nil, "BACKGROUND")
-	cbg:SetColorTexture(1, 1, 1, 0.04)
-	cbg:SetAllPoints()
-	Replay.dead = c:CreateTexture(nil, "BORDER")
-	Replay.dead:SetColorTexture(0.9, 0.15, 0.15, 0.18)
-	Replay.melee = c:CreateTexture(nil, "BORDER")
-	Replay.melee:SetColorTexture(0.2, 0.8, 0.2, 0.15)
-	Replay.spot = c:CreateTexture(nil, "BORDER", nil, 1)
-	Replay.spot:SetColorTexture(1, 0.8, 0.1, 0.6)
-	Replay.spot:SetHeight(1)
-	Replay.yLabels = {}
-	for i = 1, 3 do
-		local l = c:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-		Replay.yLabels[i] = l
+	Replay.rows = {}
+	local hist = ns.UI.button(p, "History", 80, function() ns.History.Open() end)
+	hist:SetPoint("TOPRIGHT", -76, -8)
+	Replay.empty = p:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	Replay.empty:SetPoint("TOPLEFT", 18, -50)
+	Replay.empty:SetText("Nothing to replay yet: finish a drill, or import a WoWSims log (WoWSims button).")
+	for i = 1, 5 do
+		local row = {}
+		row.btn = ns.UI.button(p, "Watch", 70, nil)
+		row.btn:SetPoint("TOPLEFT", 18, -42 - (i - 1) * 40)
+		row.title = p:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		row.title:SetPoint("TOPLEFT", row.btn, "TOPRIGHT", 10, 2)
+		row.info = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		row.info:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -3)
+		Replay.rows[i] = row
 	end
-	Replay.lines, Replay.glines, Replay.marks, Replay.marksText = {}, {}, {}, {}
-	Replay.text = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	Replay.text:SetPoint("TOPLEFT", c, "BOTTOMLEFT", 0, -6)
-	Replay.text:SetWidth(CW)
-	Replay.text:SetJustifyH("LEFT")
+	Replay.note = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	Replay.note:SetPoint("BOTTOMLEFT", 18, 12)
+	Replay.note:SetWidth(540)
+	Replay.note:SetJustifyH("LEFT")
+	Replay.note:SetText("Your last run and your best run in each mode are kept between sessions. In a replay: Next / Prev jump between your mistakes, View switches to the ghost's run (the perfect bot, or the WoWSims run if you train against it), and the strip under the view jumps anywhere.")
 end
-
-local function segment(pool, i, parent, r, g, b, a, thick)
-	local l = pool[i]
-	if not l then
-		if parent.CreateLine then
-			l = parent:CreateLine(nil, "ARTWORK")
-		else
-			l = parent:CreateTexture(nil, "ARTWORK")
-		end
-		pool[i] = l
-	end
-	if l.SetThickness then l:SetThickness(thick) end
-	l:SetColorTexture(r, g, b, a)
-	l:Show()
-	return l
-end
-
-local function drawPath(pool, samples, t0, yOf, r, g, b, a, thick)
-	local c, n = Replay.chart, 0
-	local prevX, prevY
-	for _, smp in ipairs(samples) do
-		local t = smp[1]
-		if t >= t0 - 0.1 and t <= t0 + PAGE + 0.1 then
-			local x = (t - t0) / PAGE * CW
-			local y = yOf(smp[2])
-			if prevX then
-				n = n + 1
-				local l = segment(pool, n, c, r, g, b, a, thick)
-				if l.SetStartPoint then
-					l:SetStartPoint("BOTTOMLEFT", c, prevX, prevY)
-					l:SetEndPoint("BOTTOMLEFT", c, x, y)
-				else
-					l:ClearAllPoints()
-					l:SetSize(2, 2)
-					l:SetPoint("CENTER", c, "BOTTOMLEFT", x, y)
-				end
-			end
-			prevX, prevY = x, y
-		end
-	end
-	for i = n + 1, #pool do pool[i]:Hide() end
-end
-
-local MARK_COLOR = {
-	shot = { 0.35, 0.65, 1 }, swing = { 1, 0.55, 0.15 }, raptor = { 1, 0.85, 0.1 },
-	spell = { 0.8, 0.5, 1 }, item = { 0.3, 1, 0.5 }, mech = { 1, 0.2, 0.2 },
-}
 
 function Replay.Refresh()
+	local list = choices()
+	Replay.empty:SetShown(#list == 0)
+	for i, row in ipairs(Replay.rows) do
+		local c = list[i]
+		if c then
+			local meta = c.packed and c.packed.meta or {}
+			row.title:SetText(c.title)
+			row.info:SetText(grey((c.label or meta.label or "") .. (meta.date and meta.date ~= "" and ("   " .. meta.date) or "")))
+			row.btn:SetScript("OnClick", function() play(c) end)
+			row.btn:Show(); row.title:Show(); row.info:Show()
+		else
+			row.btn:Hide(); row.title:Hide(); row.info:Hide()
+		end
+	end
+end
+
+------------------------------------------------------------------------
+-- WoWSims import: paste a sim's exported log (SimImport.lua turns it into a
+-- recording). Watch it like a replay, train against it as the ghost (the
+-- position bar, "Sim:" next press, replays) and compare your drills with it.
+
+local Sim = {}
+ns.Sim = Sim
+
+local cache -- { packed = ..., rec = ... }: the unpacked import
+
+-- The imported recording, or nil.
+function Sim.Rec()
+	local imp = ns.db.simImport
+	if type(imp) ~= "table" or not imp.packed then return nil end
+	if not cache or cache.packed ~= imp.packed then
+		local rec = ns.Playback.Unpack(imp.packed)
+		if rec then rec.meta = rec.meta or {}; rec.meta.sim = true end
+		cache = { packed = imp.packed, rec = rec }
+	end
+	return cache.rec
+end
+
+function Sim.Info()
+	local imp = ns.db.simImport
+	return type(imp) == "table" and imp.info or nil
+end
+
+-- The sim's recording when it's the ghost to train against.
+function Sim.GhostRec()
+	return ns.db.simGhost and Sim.Rec() or nil
+end
+
+function Sim.IsSim(rec) return rec and rec.meta and rec.meta.sim and true or false end
+
+local function fmtDur(t) return ("%d:%02d"):format(floor((t or 0) / 60), floor((t or 0) % 60)) end
+
+-- A spell or item the trainer has no button for (Blood Fury, trinkets...).
+local function otherName(o)
+	local name
+	if o.kind == "Spell" and GetSpellInfo then name = GetSpellInfo(o.id)
+	elseif o.kind == "Item" then
+		if C_Item and C_Item.GetItemNameByID then name = C_Item.GetItemNameByID(o.id) end
+		if not name and GetItemInfo then name = GetItemInfo(o.id) end
+	end
+	return name or (o.kind:lower() .. " " .. o.id)
+end
+
+local function abilityName(id)
+	local a = ns.Data.abilities[id]
+	return a and a.name or tostring(id)
+end
+Sim.AbilityName = abilityName
+
+-- Import pasted text. Returns true, or false and why.
+function Sim.Import(text)
+	local ok, rec, info = pcall(ns.SimImport.Parse, text, ns.UI:DrillSettings())
+	if not ok then return false, "Couldn't read that log: " .. tostring(rec) end
+	if not rec then return false, info end
+	local style = info.rotationStyle == "normal" and "Normal weave" or "Max weave"
+	local label = ("WoWSims %s %s"):format(style, fmtDur(info.duration))
+	local okp, packed = pcall(ns.Playback.Pack, rec, {
+		date = date and date("%Y-%m-%d %H:%M") or "", label = label, mode = "rotation", sim = true,
+	})
+	if not okp then return false, "Couldn't save the import: " .. tostring(packed) end
+	ns.db.simImport = { packed = packed, info = info }
+	cache = nil
+	return true
+end
+
+function Sim.Clear()
+	ns.db.simImport = false
+	ns.db.simGhost = false
+	cache = nil
+end
+
+-- Watch the sim's run in the window, with the coach explaining it.
+function Sim.Watch(seek)
+	local rec = Sim.Rec()
+	if not rec then ns.msg("no WoWSims log imported yet (the WoWSims button).") return end
+	Overlay.HideAll()
+	local meta = ns.db.simImport.packed.meta or {}
+	ns.Player.StartReplay(rec, nil, { label = meta.label, seek = seek, coach = true })
+end
+
+-- The ghost for a replay of one of your drills: the sim when you train
+-- against it, else the drill's own perfect ghost.
+function Sim.ReplayGhost(ghost)
+	return Sim.GhostRec() or ghost
+end
+
+-- Your drill against the sim, as lines (empty if there's nothing to compare).
+function Sim.CompareLines(rec)
+	local simRec = Sim.Rec()
+	if not (rec and simRec) or Sim.IsSim(rec) then return {} end
+	local you, sim = ns.SimImport.Metrics(rec), ns.SimImport.Metrics(simRec)
+	return ns.SimImport.Compare(you, sim, abilityName)
+end
+
+-- One line for the results screen.
+function Sim.ResultLine(rec)
+	local simRec = Sim.Rec()
+	if not (rec and simRec) then return nil end
+	local you, sim = ns.SimImport.Metrics(rec), ns.SimImport.Metrics(simRec)
+	if not (you and sim) then return nil end
+	local function pair(label, a, b, fmt)
+		if not (a and b) then return nil end
+		return ("%s " .. fmt .. " |cff999999(" .. fmt .. ")|r"):format(label, a, b)
+	end
+	local kept = {}
+	local function add(x) if x then kept[#kept + 1] = x end end
+	add(pair("Auto Shots/min", you.perMin(you.shots), sim.perMin(sim.shots), "%.1f"))
+	add(pair("walk-in", you.inDelay, sim.inDelay, "%.2fs"))
+	if you.rotation then add(pair("GCD used", you.gcdUse * 100, sim.gcdUse * 100, "%.0f%%")) end
+	return "|cff88ccffvs WoWSims:|r " .. table.concat(kept, "   ")
+end
+
+function Sim.Open()
+	Sim.message = nil
+	Overlay.Open(Sim)
+end
+
+function Sim.Create()
 	local UI = ns.UI
-	local rec, ghost = UI.lastRec, UI.lastGhost
-	if not rec then return end
-	local s = rec.settings
-	local dur = rec.duration
-	local pages = max(1, math.ceil(dur / PAGE))
-	page = min(page, pages)
-	local t0 = (page - 1) * PAGE
-	Replay.pageText:SetText(("%d:%02d - %d:%02d"):format(floor(t0 / 60), t0 % 60, floor((t0 + PAGE) / 60), (t0 + PAGE) % 60))
-	Replay.ghostBtn:SetText("Ghost: " .. (showGhost and "on" or "off"))
+	local p = Overlay.New(Sim, "WoWSims import")
+	local help = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	help:SetPoint("TOPLEFT", 18, -38)
+	help:SetWidth(540)
+	help:SetJustifyH("LEFT")
+	help:SetText("In WoWSims Forever, run the sim and use |cffffd100Export log|r on the result. Open the file, select all, copy, then click the box below and paste (Ctrl+V). Pasting a long log can take a second or two.")
 
-	local top = s.spot + 3
-	local function yOf(d) return min(CH, max(0, d / top * CH)) end
-	local c = Replay.chart
-	Replay.melee:ClearAllPoints()
-	Replay.melee:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 0, 0)
-	Replay.melee:SetPoint("TOPRIGHT", c, "BOTTOMRIGHT", 0, yOf(s.meleeRange))
-	Replay.dead:ClearAllPoints()
-	Replay.dead:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 0, yOf(s.meleeRange))
-	Replay.dead:SetPoint("TOPRIGHT", c, "BOTTOMRIGHT", 0, yOf(s.minRange))
-	Replay.spot:ClearAllPoints()
-	Replay.spot:SetPoint("LEFT", c, "BOTTOMLEFT", 0, yOf(s.spot))
-	Replay.spot:SetPoint("RIGHT", c, "BOTTOMRIGHT", 0, yOf(s.spot))
-	for i, v in ipairs({ s.meleeRange, s.minRange, s.spot }) do
-		local l = Replay.yLabels[i]
-		l:ClearAllPoints()
-		l:SetPoint("RIGHT", c, "BOTTOMLEFT", -2, yOf(v))
-		l:SetText(("%g"):format(floor(v * 10 + 0.5) / 10))
+	local box = CreateFrame("EditBox", nil, p)
+	Sim.box = box
+	box:SetSize(540, 40)
+	box:SetPoint("TOPLEFT", help, "BOTTOMLEFT", 0, -6)
+	box:SetAutoFocus(false)
+	box:SetMultiLine(true)
+	-- WoW pastes one character at a time and re-wraps the whole box after each one, so a
+	-- 600 KB log in an unlimited box takes hours. The box keeps only a little text; the
+	-- paste is collected character by character in OnChar (still called past the limit).
+	box:SetMaxBytes(1024)
+	box:SetFontObject(GameFontHighlightSmall)
+	box:SetTextInsets(6, 6, 4, 4)
+	local bbg = box:CreateTexture(nil, "BACKGROUND")
+	bbg:SetColorTexture(0.12, 0.12, 0.14, 1)
+	bbg:SetAllPoints()
+	local hint = box:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	hint:SetPoint("LEFT", 8, 0)
+	hint:SetText("Click here and paste the exported log (Ctrl+V)")
+	Sim.hint = hint
+	box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+	local buf, n = {}, 0
+	-- Everything pasted or typed since the box was clicked, then empty it again.
+	function Sim.TakePaste()
+		local text = n > 0 and table.concat(buf, "", 1, n) or ""
+		local shown = box:GetText()
+		if #shown > #text then text = shown end -- OnChar missed it: use what the box holds
+		wipe(buf); n = 0
+		box:SetText("")
+		return text
 	end
-
-	drawPath(Replay.glines, (showGhost and ghost) and ghost.samples or {}, t0, yOf, 0.7, 0.7, 0.7, 0.45, 3)
-	drawPath(Replay.lines, rec.samples, t0, yOf, 1, 1, 1, 1, 2)
-
-	-- Event markers along the top (you) and, faint, the bottom (ghost).
-	local n = 0
-	local function mark(ev, isGhost)
-		local t = ev[1]
-		if t < t0 or t > t0 + PAGE then return end
+	function Sim.PasteSize() return math.max(n, #box:GetText()) end
+	box:SetScript("OnEditFocusGained", function(self)
+		hint:Hide()
+		wipe(buf); n = 0
+		self:SetText("")
+	end)
+	box:SetScript("OnEditFocusLost", function(self) hint:SetShown(Sim.PasteSize() == 0) end)
+	box:SetScript("OnChar", function(_, c)
 		n = n + 1
-		local m = Replay.marks[n]
-		if not m then m = c:CreateTexture(nil, "OVERLAY"); Replay.marks[n] = m end
-		local col = MARK_COLOR[ev[2]] or MARK_COLOR.spell
-		m:SetColorTexture(col[1], col[2], col[3], isGhost and 0.4 or 1)
-		m:SetSize(2, isGhost and 6 or 10)
-		m:ClearAllPoints()
-		m:SetPoint(isGhost and "BOTTOM" or "TOP", c, isGhost and "BOTTOMLEFT" or "TOPLEFT", (t - t0) / PAGE * CW, 0)
-		m:Show()
-	end
-	for _, ev in ipairs(rec.events) do mark(ev, false) end
-	if showGhost and ghost then for _, ev in ipairs(ghost.events) do mark(ev, true) end end
-	for i = n + 1, #Replay.marks do Replay.marks[i]:Hide() end
+		buf[n] = c
+		Sim.pasteAt = GetTime()
+	end)
+	box:SetScript("OnTextChanged", function(_, user)
+		if user then Sim.pasteAt = GetTime() end
+	end)
+	-- A paste arrives in one go: import it once characters stop coming.
+	p:SetScript("OnUpdate", function()
+		if Sim.pasteAt and GetTime() - Sim.pasteAt > 0.2 then
+			Sim.pasteAt = nil
+			if Sim.PasteSize() <= 2000 then return end
+			Sim.pasted = Sim.TakePaste()
+			box:ClearFocus()
+			Sim.message = ("Received %d KB, reading the log..."):format(math.ceil(#Sim.pasted / 1024))
+			Sim.Refresh()
+			-- Let the message draw before the parse takes its moment.
+			if C_Timer and C_Timer.After then C_Timer.After(0.05, Sim.DoImport) else Sim.DoImport() end
+		end
+	end)
 
-	local sm, gs = rec.summary, ghost and ghost.summary
-	Replay.text:SetText(table.concat({
-		"|cffffffffwhite|r = you   " .. (showGhost and "|cffaaaaaagrey|r = perfect ghost   " or "") ..
-			"ticks: |cff5aa5ffAuto Shot|r |cffff8c26swing|r |cffffd100Raptor|r |cffcc80ffspell|r |cff40ff80item|r |cffff3333mechanic|r",
-		("You: %d weaves, %.2fs wasted per weave, grade %s"):format(sm.weaves, sm.wastePerWeave, gradeText(sm.grade)) ..
-			(gs and ("     Ghost: %d weaves, %.2fs per weave"):format(gs.weaves, gs.wastePerWeave) or ""),
-	}, "\n"))
+	Sim.status = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	Sim.status:SetPoint("TOPLEFT", box, "BOTTOMLEFT", 0, -8)
+	Sim.status:SetWidth(262)
+	Sim.status:SetJustifyH("LEFT")
+	Sim.status:SetJustifyV("TOP")
+	Sim.status:SetSpacing(2)
+
+	Sim.compare = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	Sim.compare:SetPoint("TOPLEFT", box, "BOTTOMLEFT", 278, -8)
+	Sim.compare:SetWidth(262)
+	Sim.compare:SetJustifyH("LEFT")
+	Sim.compare:SetJustifyV("TOP")
+	Sim.compare:SetSpacing(1)
+
+	local imp = UI.button(p, "Import", 70, function() Sim.DoImport() end)
+	imp:SetPoint("BOTTOMLEFT", 18, 10)
+	Sim.watchBtn = UI.button(p, "Watch the sim", 104, function() Sim.Watch() end)
+	Sim.watchBtn:SetPoint("LEFT", imp, "RIGHT", 6, 0)
+	Sim.ghostBtn = UI.button(p, "", 150, function()
+		ns.db.simGhost = not ns.db.simGhost
+		Sim.Refresh()
+	end)
+	Sim.ghostBtn:SetPoint("LEFT", Sim.watchBtn, "RIGHT", 6, 0)
+	Sim.ghostBtn:SetScript("OnEnter", function(self)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetText("Train against")
+		GameTooltip:AddLine("Sim: the imported run is the ghost on the position bar while you play, its next press shows as \"Sim:\" under the coach, and replays of your drills compare you with it. Bot: the trainer's own perfect player on your drill.", 1, 1, 1, true)
+		GameTooltip:Show()
+	end)
+	Sim.ghostBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	Sim.clearBtn = UI.button(p, "Clear", 60, function() Sim.Clear(); Sim.Refresh() end)
+	Sim.clearBtn:SetPoint("LEFT", Sim.ghostBtn, "RIGHT", 6, 0)
+end
+
+function Sim.DoImport()
+	local text = Sim.pasted or Sim.TakePaste()
+	Sim.pasted = nil
+	if #text < 50 then Sim.message = "|cffff8040Paste the log into the box first.|r"; Sim.Refresh(); return end
+	local ok, why = Sim.Import(text)
+	Sim.box:ClearFocus()
+	if ok then
+		ns.db.simGhost = true
+		Sim.message = "|cff40ff40Imported.|r You now train against it (the button below switches back to the bot)."
+	else
+		Sim.message = "|cffff8040" .. tostring(why) .. "|r"
+	end
+	Sim.Refresh()
+end
+
+function Sim.Refresh()
+	if not Sim.panel then return end
+	local info, rec = Sim.Info(), Sim.Rec()
+	local lines = {}
+	if Sim.message then lines[#lines + 1] = Sim.message end
+	if info and rec then
+		local meta = ns.db.simImport.packed.meta or {}
+		lines[#lines + 1] = ("|cffffd100%s|r  %s"):format(meta.label or "WoWSims run", grey(meta.date or ""))
+		lines[#lines + 1] = ("%d Auto Shots, %d swings (%d weaves)"):format(info.shots or 0, info.swings or 0, info.weaves or 0)
+		lines[#lines + 1] = ("Bow %.2fs +%d%% haste, two-hander %.2fs, %d mana"):format(
+			info.rangedSpeed or 0, info.rangedHaste or 0, info.meleeSpeed or 0, info.manaMax or 0)
+		if info.avgInDelay then lines[#lines + 1] = ("Walks in %.2fs after the shot on average"):format(info.avgInDelay) end
+		local used = {}
+		for id, n in pairs(info.used or {}) do used[#used + 1] = { id, n } end
+		table.sort(used, function(a, b) return a[2] > b[2] end)
+		local u = {}
+		for _, x in ipairs(used) do u[#u + 1] = abilityName(x[1]) .. " " .. x[2] end
+		if #u > 0 then lines[#lines + 1] = grey(table.concat(u, ", ")) end
+		local o = {}
+		for _, x in ipairs(info.others or {}) do
+			if not x.prepull then o[#o + 1] = otherName(x) .. " " .. x.n end
+		end
+		if #o > 0 then lines[#lines + 1] = grey("Not in the trainer: " .. table.concat(o, ", ")) end
+	elseif not Sim.message then
+		lines[#lines + 1] = grey("Nothing imported yet.")
+	end
+	Sim.status:SetText(table.concat(lines, "\n"))
+
+	local cmp = {}
+	local last = ns.UI.lastRec
+	if rec and last then
+		cmp[#cmp + 1] = "|cffffd100Your last drill vs the sim|r"
+		for i, l in ipairs(Sim.CompareLines(last)) do
+			if i > 14 then break end
+			cmp[#cmp + 1] = l
+		end
+	elseif rec then
+		cmp[#cmp + 1] = grey("Finish a drill to compare it with the sim here.")
+	end
+	Sim.compare:SetText(table.concat(cmp, "\n"))
+
+	local has = rec ~= nil
+	if has then Sim.watchBtn:Enable(); Sim.ghostBtn:Enable(); Sim.clearBtn:Enable()
+	else Sim.watchBtn:Disable(); Sim.ghostBtn:Disable(); Sim.clearBtn:Disable() end
+	Sim.ghostBtn:SetText("Train against: " .. ((has and ns.db.simGhost) and "Sim" or "Bot"))
+	Sim.hint:SetShown(Sim.PasteSize() == 0 and not Sim.box:HasFocus())
 end

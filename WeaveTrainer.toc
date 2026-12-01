@@ -1,12 +1,14 @@
 ## Interface: 16001
 ## Title: Weave Trainer
 ## Notes: A practice minigame for hunter melee weaving and the Survival rotation, scored on wasted time. Opens at flight masters. /weave
-## Version: 1.1.1
+## Version: 1.2.0
 ## SavedVariables: WeaveTrainerDB
 ## IconTexture: Interface\Icons\Ability_Hunter_RunningShot
 
 Data.lua
 Engine.lua
+Playback.lua
+SimImport.lua
 Keybinds.lua
 Macros.lua
 Panels.lua
@@ -16,5 +18,8 @@ Extras.lua
 Tutorial.lua
 Live.lua
 Bars.lua
+Narrate.lua
+Player.lua
+Recent.lua
 UI.lua
 Core.lua
